@@ -1,0 +1,158 @@
+/******************************************************************************
+ * Copyright (c) 2024, Tri Dao.
+ * Tree mask extension for shared prefix (tree) attention.
+ ******************************************************************************/
+
+#pragma once
+
+#include <cute/tensor.hpp>
+
+#include "utils.h"
+
+namespace flash {
+
+using namespace cute;
+
+// Maximum supported tree depth (number of visible intervals per node).
+// Agentic scenarios typically have depth < 20; 32 provides headroom.
+static constexpr int kMaxTreeDepth = 32;
+
+// Per-thread register cache of the visible intervals for one node.
+struct NodeRanges {
+    int num_ranges;
+    int2 ranges[kMaxTreeDepth];  // (start, end) pairs
+};
+
+template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma>
+struct TreeMask {
+
+    int const thread_idx;
+    int const seqlen;  // flattened sequence length
+
+    // Device pointers (from Flash_fwd_params)
+    int const * __restrict__ node_ranges_ptr;      // [N, max_depth, 2]
+    int const * __restrict__ node_num_ranges_ptr;   // [N]
+    int const * __restrict__ token_to_node_ptr;     // [S]
+    uint8_t const * __restrict__ block_mask_ptr;    // [num_q_blocks, num_k_blocks]
+    int const max_depth;
+    int const num_k_blocks;
+
+    // Register-cached ranges for the current node
+    NodeRanges cached_ranges;
+    int cached_node_id;
+
+    CUTLASS_DEVICE
+    TreeMask(int thread_idx, int seqlen,
+             int const* node_ranges, int const* node_num_ranges,
+             int const* token_to_node, uint8_t const* block_mask,
+             int max_depth, int num_k_blocks)
+        : thread_idx(thread_idx)
+        , seqlen(seqlen)
+        , node_ranges_ptr(node_ranges)
+        , node_num_ranges_ptr(node_num_ranges)
+        , token_to_node_ptr(token_to_node)
+        , block_mask_ptr(block_mask)
+        , max_depth(max_depth)
+        , num_k_blocks(num_k_blocks)
+        , cached_node_id(-1)
+    {}
+
+    // Load visible intervals for the given node into register cache.
+    CUTLASS_DEVICE
+    void load_node_ranges(int node_id) {
+        if (node_id == cached_node_id) return;  // already cached
+        cached_node_id = node_id;
+        cached_ranges.num_ranges = node_num_ranges_ptr[node_id];
+        // node_ranges layout: [N, max_depth, 2], row-major
+        int const base = node_id * max_depth * 2;
+        #pragma unroll
+        for (int r = 0; r < kMaxTreeDepth; ++r) {
+            if (r < cached_ranges.num_ranges) {
+                cached_ranges.ranges[r].x = node_ranges_ptr[base + r * 2];
+                cached_ranges.ranges[r].y = node_ranges_ptr[base + r * 2 + 1];
+            } else {
+                cached_ranges.ranges[r].x = 0;
+                cached_ranges.ranges[r].y = 0;
+            }
+        }
+    }
+
+    // Check if k_pos falls within any of the cached visible intervals.
+    CUTLASS_DEVICE
+    bool is_visible(int k_pos) const {
+        #pragma unroll
+        for (int r = 0; r < kMaxTreeDepth; ++r) {
+            if (r >= cached_ranges.num_ranges) break;
+            if (k_pos >= cached_ranges.ranges[r].x &&
+                k_pos <  cached_ranges.ranges[r].y) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Read block-level mask value: 0=skip, 1=element mask, 2=fully visible.
+    CUTLASS_DEVICE
+    uint8_t get_block_mask_value(int m_block, int n_block) const {
+        return block_mask_ptr[m_block * num_k_blocks + n_block];
+    }
+
+    // Element-level masking, signature aligned with Mask::apply for drop-in use.
+    template <bool Seqlenk_mask=false, typename Engine, typename Layout>
+    CUTLASS_DEVICE
+    void apply(Tensor<Engine, Layout> &tSrS,
+               int const m_block, int const n_block) {
+        static_assert(Layout::rank == 3, "Only support 3D Tensor");
+
+        auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
+        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
+
+        Tensor cS = cute::make_identity_tensor(
+            Shape<Int<kBlockM>, Int<kBlockN>>{});
+        Tensor tScS = thread_mma.partition_C(cS);
+        Tensor tSrS_rowcol = make_tensor(
+            tSrS.data(),
+            flash::convert_layout_acc_rowcol(tSrS.layout()));
+        Tensor tScS_rowcol = make_tensor(
+            tScS.data(),
+            flash::convert_layout_acc_rowcol(tScS.layout()));
+        Tensor t0ScS = thread0_mma.partition_C(cS);
+        Tensor t0ScS_rowcol = make_tensor(
+            t0ScS.data(),
+            flash::convert_layout_acc_rowcol(t0ScS.layout()));
+
+        int const thread_col_offset = get<1>(tScS_rowcol(_0{}, _0{}));
+
+        #pragma unroll
+        for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
+            int const row_global = get<0>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+
+            // Out-of-bounds row: mask entire row
+            if (row_global >= seqlen) {
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+                continue;
+            }
+
+            // Load visible ranges for this row's node
+            int const node_id = token_to_node_ptr[row_global];
+            load_node_ranges(node_id);
+
+            #pragma unroll
+            for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                int const col_global = int(get<1>(t0ScS_rowcol(_0{}, n)))
+                                       + thread_col_offset
+                                       + n_block * kBlockN;
+
+                // Causality + tree-structure visibility
+                if (col_global >= seqlen || col_global > row_global || !is_visible(col_global)) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+            }
+        }
+    }
+};
+
+} // namespace flash

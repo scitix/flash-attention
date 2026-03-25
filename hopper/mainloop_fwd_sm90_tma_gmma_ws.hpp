@@ -18,6 +18,7 @@
 #include "seqlen.h"
 #include "block.h"
 #include "mask.h"
+#include "tree_mask.h"
 #include "pack_gqa.h"
 #include "paged_kv.h"
 #include "rotary.h"
@@ -608,13 +609,18 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) {
                 scheduler_prefetch();
                 return;
             }
+        }
+        // Tree mask may also produce empty ranges
+        if (params.is_tree && n_block_max <= n_block_min) {
+            scheduler_prefetch();
+            return;
         }
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
@@ -977,11 +983,12 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) { return false; }
         }
+        if (params.is_tree && n_block_max <= n_block_min) { return false; }
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -1062,6 +1069,14 @@ struct CollectiveMainloopFwdSm90 {
         flash::Mask<kBlockM, kBlockN, PackGQA, TiledMmaQK> mask(
             thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
+        );
+
+        // Tree mask: constructed only when Is_tree, otherwise unused
+        [[maybe_unused]] flash::TreeMask<kBlockM, kBlockN, PackGQA, TiledMmaQK> tree_mask(
+            thread_idx, seqlen_k,
+            params.node_ranges, params.node_num_ranges,
+            params.token_to_node, params.block_mask,
+            params.max_depth, params.num_k_blocks
         );
 
         float softcap_val = params.softcap_val;
@@ -1147,7 +1162,11 @@ struct CollectiveMainloopFwdSm90 {
                 flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
             }
             scoremod_premask_fn(tSrS);
-            mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+            if (params.is_tree) {
+                tree_mask.apply(tSrS, m_block, n_block);
+            } else {
+                mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+            }
 
             Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/true, /*Check_inf=*/true>(tSrS);
             // Don't need to store scales to send to WG1 (in the case of LargeHeadDimV) since it's 1.f
@@ -1206,6 +1225,26 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
+            if (params.is_tree) {
+                // Tree mask path: per-block dispatch based on block_mask value
+                auto tree_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
+                auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
+                auto tree_full_mask_fn = [&](auto& tSrS, int n_block) {
+                    #pragma unroll
+                    for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+                };
+                #pragma unroll 1
+                for (; n_block >= n_block_min; --n_block) {
+                    uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
+                    if (bm == 0) {
+                        fwd_step(n_block, tree_full_mask_fn, cute::true_type{} /*check_inf*/);
+                    } else if (bm == 2) {
+                        fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*check_inf*/);
+                    } else {
+                        fwd_step(n_block, tree_mask_fn, cute::true_type{} /*check_inf*/);
+                    }
+                }
+            } else {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
                 int const n_block_min_causal_local_mask = BlockMN_t::get_n_block_min_causal_local_mask(
@@ -1233,6 +1272,7 @@ struct CollectiveMainloopFwdSm90 {
                     fwd_step(n_block, local_mask_fn, cute::bool_constant<Is_local>{} /*check_inf*/);
                 }
             }
+            } // end !Is_tree
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
@@ -1304,6 +1344,30 @@ struct CollectiveMainloopFwdSm90 {
                 pipeline_v.consumer_release(smem_pipe_read);  // release V
             };
 
+            if (params.is_tree) {
+                // Tree mask: first iteration with tree mask
+                auto tree_first_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
+                fwd_step(n_block, tree_first_mask_fn, cute::true_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
+                --n_block;
+                // Tree mask: remaining iterations, dispatch per block_mask value
+                auto tree_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
+                auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
+                auto tree_full_mask_fn = [&](auto& tSrS, int n_block) {
+                    #pragma unroll
+                    for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+                };
+                #pragma unroll 1
+                for (; n_block >= n_block_min; --n_block) {
+                    uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
+                    if (bm == 0) {
+                        fwd_step(n_block, tree_full_mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
+                    } else if (bm == 2) {
+                        fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::false_type{} /*check_inf*/);
+                    } else {
+                        fwd_step(n_block, tree_mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
+                    }
+                }
+            } else {
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
             fwd_step(n_block, first_iter_mask_fn, cute::true_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
             --n_block;
@@ -1333,6 +1397,7 @@ struct CollectiveMainloopFwdSm90 {
                     fwd_step(n_block, local_mask_fn, cute::false_type{} /*is_first_iter*/, cute::bool_constant<Is_local>{} /*check_inf*/);
                 }
             }
+            } // end !Is_tree
             warp_scheduler_barrier_arrive();
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
@@ -1371,11 +1436,12 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) { return false; }
         }
+        if (params.is_tree && n_block_max <= n_block_min) { return false; }
 
         Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVtMma{});
         Tensor sP = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutP{});

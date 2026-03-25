@@ -165,6 +165,24 @@ struct Flash_fwd_params : public Qkv_params {
 
     int arch;
     int num_sm;
+
+    // ========== Tree Mask fields ==========
+    // Node attention ranges: visible intervals per node
+    // shape: [num_nodes, max_depth, 2], row-major
+    int * __restrict__ node_ranges;
+    // Number of valid ranges per node, shape: [num_nodes]
+    int * __restrict__ node_num_ranges;
+    // Token → Node mapping, shape: [total_tokens]
+    int * __restrict__ token_to_node;
+    // Block-level mask, shape: [num_q_blocks, num_k_blocks], uint8
+    // 0 = skip, 1 = element mask, 2 = no mask (fully visible)
+    uint8_t * __restrict__ block_mask;
+    // Per Q-block K-block range [min, max), shape: [num_q_blocks, 2]
+    int * __restrict__ q_block_n_range;
+    int max_depth;
+    int num_nodes;
+    int num_k_blocks;
+    bool is_tree;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
