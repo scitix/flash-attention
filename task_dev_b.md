@@ -198,40 +198,55 @@ Block skip ratio 随序列长度增加（25% → 68% for wide_fanout），TMA sk
 - IntraWGOverlap 路径：`fwd_step_tree_skip` lambda 跳过 QK GEMM（直接填 -inf）+ 条件跳过 PV GEMM（当 `prev_p_is_zero=true`）
 - 非 IntraWGOverlap 路径：`fwd_step_tree_skip_nonoverlap` 跳过 QK 和 PV GEMM
 - Producer 端 K TMA skip：`tree_skip_block(n_block)` 检查 `block_mask==0` 时跳过 K TMA（`complete_transaction` 代替）
-- V TMA skip 已尝试但回退：IntraWGOverlap 管线 V 错位一步，导致后续非零块的 PV GEMM 读到 NaN
+- V TMA skip 已尝试但回退：`complete_transaction` 在 IntraWGOverlap 管线下导致同步问题（原因待定）
+
+#### 1b. PV GEMM skip for visible blocks ✅（新增）
+- `fwd_step` 新增 `skip_pv` 参数：当 `prev_p_is_zero=true` 时跳过 PV GEMM（避免 0*V 的无效矩阵乘）
+- `warpgroup_wait` 修复：`skip_pv=true` 时使用 `warpgroup_wait<0>()`（仅 QK GEMM 1 个 outstanding），`skip_pv=false` 时保持 `warpgroup_wait<1>()`（QK+PV 2 个 outstanding）
+- Final PV guard：循环后 `tree_last_p_is_zero=true` 时跳过最终 PV GEMM
+- 三路分发传递 `skip_pv=prev_p_is_zero`：bm==2 和 bm==1 路径均传入
 
 #### 2. `compute_block_mask` 优化 ✅（主要性能提升源）
 - 原始实现使用 Python 集合操作 `common_visible` 逐 token 遍历（O(S) per Q-block），S=2048 时耗时 3ms
 - 优化为 interval intersection：用排序区间列表的 O(depth) 交集替代 O(S) 集合操作，耗时降至 ~1.2ms
 - 新增 `precompute_tree_metadata()` API：一次性预计算 block_mask 等 metadata 并缓存到 GPU，后续调用跳过所有 Python 预处理
 
-#### 3. 性能结果（with precomputed metadata）
+#### 3. 性能结果（with precomputed metadata + PV GEMM skip）
 
 ```
      S       Topology Branches  Expand   Tree(ms)  Varlen(ms)  Speedup  Skip%  Elem%  Full%
-   512    single_node        1   1.00x      0.232       0.156    0.67x  25.0%  50.0%  25.0%
-   512         binary        2   1.50x      0.242       0.156    0.65x  25.0%  58.3%  16.7%
-  1024    single_node        1   1.00x      0.364       0.276    0.76x  37.5%  27.1%  35.4%
-  1024     deep_chain        1   1.00x      0.358       0.296    0.83x  37.5%  27.1%  35.4%
-  2048    single_node        1   1.00x      0.909       0.606    0.67x  44.8%  13.5%  41.7%
-  2048         binary        2   1.50x      0.956       0.695    0.73x  49.0%  17.2%  33.9%
-  4096    single_node        1   1.00x      3.034       2.046    0.67x  48.0%   6.9%  45.1%
-  4096         binary        2   1.50x      3.034       2.256    0.74x  53.3%   8.9%  37.9%
+   512    single_node        1   1.00x      0.189       0.159    0.84x  25.0%  50.0%  25.0%
+   512         binary        2   1.50x      0.198       0.143    0.72x  25.0%  58.3%  16.7%
+   512     deep_chain        1   1.00x      0.196       0.157    0.80x  25.0%  50.0%  25.0%
+   512    wide_fanout        4   1.60x      0.259       0.135    0.52x  25.0%  75.0%   0.0%
+  1024    single_node        1   1.00x      0.336       0.251    0.75x  37.5%  27.1%  35.4%
+  1024         binary        2   1.50x      0.357       0.250    0.70x  41.7%  33.3%  25.0%
+  1024     deep_chain        1   1.00x      0.338       0.289    0.86x  37.5%  27.1%  35.4%
+  1024    wide_fanout        4   1.60x      0.425       0.270    0.64x  45.8%  41.7%  12.5%
+  2048    single_node        1   1.00x      0.901       0.603    0.67x  44.8%  13.5%  41.7%
+  2048         binary        2   1.50x      0.959       0.701    0.73x  49.0%  17.2%  33.9%
+  2048     deep_chain        1   1.00x      0.888       0.592    0.67x  44.8%  13.5%  41.7%
+  2048    wide_fanout        4   1.60x      0.981       0.531    0.54x  60.4%  24.5%  15.1%
+  4096    single_node        1   1.00x      2.532       2.054    0.81x  48.0%   6.9%  45.1%
+  4096         binary        2   1.50x      2.428       2.295    0.95x  53.3%   8.9%  37.9%
+  4096     deep_chain        1   1.00x      2.539       2.055    0.81x  48.0%   6.9%  45.1%
+  4096    wide_fanout        4   1.60x      2.237       1.454    0.65x  68.1%  13.0%  18.9%
 ```
 
-**与之前对比**：4-11x 慢 → 1.2-2.2x 慢（使用 precomputed metadata 时）
+**与之前对比**：4-11x 慢 → 1.05-1.9x 慢（PV GEMM skip 额外改善 ~10-15%）
 
 #### 4. 尝试过但无效/回退的优化
 
 - **Is_causal=true 路径**：tile size 变小但迭代次数增加，无净收益
-- **V TMA skip**：IntraWGOverlap 管线中 V 错位导致 0*NaN=NaN，正确修复需对 fwd_step 也添加 skip_pv 参数
+- **V TMA skip**：即使添加了 PV GEMM skip 避免 0*NaN，`complete_transaction` 在 IntraWGOverlap 管线下仍导致正确性问题（max_diff=0.279）。根本原因待定，可能与 PipelineTmaAsyncNoCluster 的 barrier 语义有关
 - **Persistent scheduler**：设置 VarlenDynamicPersistentTileScheduler 的 metadata 后性能无变化（瓶颈不在调度器）
 
 ### 后续优化方向
 
-1. **V TMA skip with zero-fill**：跳过 V TMA 时写零到 smem 或向 fwd_step 传递 skip_pv 参数，避免 0*NaN
-2. **Compile-time `Is_tree` 分支**：消除运行时分支预测开销
+1. **V TMA skip 调试**：`complete_transaction` 在 V pipeline 上导致正确性问题，需深入调试 PipelineTmaAsyncNoCluster barrier 语义
+2. **Compile-time `Is_tree` 分支**：消除运行时分支预测开销（估计 ~5-10% 改善）
 3. **将 `compute_block_mask` 移至 CUDA kernel**：消除 Python 预处理的 1.2ms 开销
+4. **Q-block n_range tightening**：更精确的 n_block 范围减少无效迭代（当前 block_mask skip 已部分实现此效果）
 
 ---
 

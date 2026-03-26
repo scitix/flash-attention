@@ -800,9 +800,9 @@ struct CollectiveMainloopFwdSm90 {
         auto load_V = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
-            // Note: we do NOT skip V TMA for tree bm==0 blocks. Even though the consumer
-            // skips PV GEMM for bm==0, the IntraWGOverlap pipeline staggers V by one step,
-            // so a subsequent non-zero block's fwd_step would read V[prev]=NaN → 0*NaN=NaN.
+            // Note: we do NOT skip V TMA for tree bm==0 blocks. Even though PV GEMM
+            // is skipped when prev_p_is_zero, the pipeline barrier complete_transaction
+            // causes subtle synchronization issues with IntraWGOverlap.
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -1221,7 +1221,7 @@ struct CollectiveMainloopFwdSm90 {
             // tiled_mma_pv.accumulate_ = GMMA::ScaleOut::Zero;
 
             // Each step does gemm0 for iter n_block, gemm1 for iter n_block + 1, and softmax for iter n_block.
-            auto fwd_step = [&](int const n_block, auto mask_fn, auto check_inf_type) {
+            auto fwd_step = [&](int const n_block, auto mask_fn, auto check_inf_type, bool skip_pv = false) {
                 static constexpr bool Check_inf = decltype(check_inf_type)::value;
                 PipelineState smem_pipe_read_v(smem_pipe_read.index(), smem_pipe_read.phase(), smem_pipe_read.count());
                 ++smem_pipe_read;
@@ -1233,9 +1233,15 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr(!HasQv) {
                     if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_v, smem_pipe_read_v); }
                 }
-                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
-                warp_scheduler_barrier_arrive();
-                warpgroup_wait<1>();
+                // Tree mask: skip PV GEMM when previous P was zero (V may not have been loaded)
+                if (!skip_pv) {
+                    flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
+                    warp_scheduler_barrier_arrive();
+                    warpgroup_wait<1>();  // 2 outstanding (QK+PV), wait until ≤1 (QK finishes)
+                } else {
+                    warp_scheduler_barrier_arrive();
+                    warpgroup_wait<0>();  // 1 outstanding (QK only), wait until ≤0 (QK finishes)
+                }
                 pipeline_k.consumer_release(smem_pipe_read);  // release K
                 if constexpr (HasQv) {
                     warpgroup_wait<0>();
@@ -1260,6 +1266,9 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
+            // Track whether last P was zero for the final PV GEMM after the loop.
+            // When true, V TMA was skipped and PV must not read garbage smem.
+            bool tree_last_p_is_zero = false;
             if (params.is_tree) {
                 // Tree mask path: per-block dispatch based on block_mask value
                 auto tree_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
@@ -1315,13 +1324,14 @@ struct CollectiveMainloopFwdSm90 {
                         fwd_step_tree_skip(n_block, /*skip_pv=*/prev_p_is_zero);
                         prev_p_is_zero = true;
                     } else if (bm == 2) {
-                        fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*check_inf*/);
+                        fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*check_inf*/, /*skip_pv=*/prev_p_is_zero);
                         prev_p_is_zero = false;
                     } else {
-                        fwd_step(n_block, tree_mask_fn, cute::true_type{} /*check_inf*/);
+                        fwd_step(n_block, tree_mask_fn, cute::true_type{} /*check_inf*/, /*skip_pv=*/prev_p_is_zero);
                         prev_p_is_zero = false;
                     }
                 }
+                tree_last_p_is_zero = prev_p_is_zero;
             } else {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
@@ -1355,7 +1365,10 @@ struct CollectiveMainloopFwdSm90 {
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
             if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
-            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
+            // Tree mask: skip final PV GEMM when last P was zero (V may not have been loaded)
+            if (!tree_last_p_is_zero) {
+                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
+            }
             float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
             cute::copy(softmax.finalize(v_descale), scores_scale);
             if constexpr (LargeHeadDimV) {
