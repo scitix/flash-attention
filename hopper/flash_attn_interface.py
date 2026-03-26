@@ -1292,15 +1292,18 @@ def compute_block_mask(
             else:
                 merged.append((s, e))
 
-        # Find the narrowest visible set (for determining fully-visible blocks)
-        min_visible = None
+        # Compute intersection of visible sets across all nodes in Q-block.
+        # A K-token is "fully visible" only if ALL nodes in the Q-block can see it.
+        common_visible = None
         for nid in nodes_in_qblock:
             visible = set()
             for r in range(nnr[nid]):
                 for pos in range(nr[nid, r, 0].item(), nr[nid, r, 1].item()):
                     visible.add(pos)
-            if min_visible is None or len(visible) < len(min_visible):
-                min_visible = visible
+            if common_visible is None:
+                common_visible = visible
+            else:
+                common_visible = common_visible & visible
 
         n_min, n_max = num_k_blocks, 0
         for kb in range(num_k_blocks):
@@ -1324,13 +1327,12 @@ def compute_block_mask(
                 block_mask[qb, kb] = 0
             elif visible_count == total_count:
                 # Check if fully visible for ALL rows in Q-block
-                all_vis = all(pos in min_visible for pos in range(k_start, k_end))
-                # Also check causality: if k_end > q_end, some rows won't see all K tokens
+                all_vis = all(pos in common_visible for pos in range(k_start, k_end))
+                # Fully visible (no element mask needed) only if:
+                # 1. All K tokens are in the visible ranges of ALL Q tokens
+                # 2. All K tokens satisfy causality for ALL Q rows:
+                #    max(col) <= min(row) => k_end - 1 <= q_start => k_end <= q_start + 1
                 if all_vis and k_end <= q_start + 1:
-                    # Only fully visible if no causal masking needed
-                    block_mask[qb, kb] = 2
-                elif all_vis and k_start < q_start:
-                    # All K tokens are before Q-block start -> fully visible (causal OK)
                     block_mask[qb, kb] = 2
                 else:
                     block_mask[qb, kb] = 1

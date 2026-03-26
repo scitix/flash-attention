@@ -25,6 +25,8 @@
 
 using namespace cute;
 
+template <typename T> struct KernelTag { using type = T; };
+
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
           bool PackGQA, bool Split, bool V_colmajor>
@@ -78,6 +80,12 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         Arch >= 90,
         flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+    >;
+    // Tree attention: force SingleTileScheduler to avoid persistent scheduler sync issues
+    using AttnKernelSingleTile = std::conditional_t<
+        Arch >= 90,
+        flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>,
+        flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>
     >;
 
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -171,34 +179,39 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
 
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
 
-    dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
-    dim3 block_dims = AttnKernel::get_block_shape();
-    int smem_size = AttnKernel::SharedStorageSize;
-    // int smem_size_q = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_q));
-    // int smem_size_k = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_k));
-    // int smem_size_v = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_v));
-    // printf("smem_size = %d, q = %d, k = %d, v = %d\n", smem_size, smem_size_q, smem_size_k, smem_size_v);
-    // Get the ptr to kernel function.
-    if constexpr (size(ClusterShape{}) > 1) {
-        void const* kernel = (void const*) cutlass::device_kernel<AttnKernel>;
-        if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    // Kernel launch helper, parameterized by kernel type to support scheduler dispatch
+    auto launch_kernel = [&](auto kernel_type_tag) {
+        using Kernel = typename decltype(kernel_type_tag)::type;
+        typename Kernel::Params kernel_params = Kernel::to_underlying_arguments({
+            mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+        });
+        dim3 grid_dims = Kernel::get_grid_shape(kernel_params);
+        dim3 block_dims = Kernel::get_block_shape();
+        int smem_size = Kernel::SharedStorageSize;
+        if constexpr (size(ClusterShape{}) > 1) {
+            void const* kernel = (void const*) cutlass::device_kernel<Kernel>;
+            if (smem_size >= 48 * 1024) {
+                CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            }
+            dim3 cluster_dims(size<0>(ClusterShape{}), size<1>(ClusterShape{}), size<2>(ClusterShape{}));
+            cutlass::ClusterLaunchParams launch_params{grid_dims, block_dims, cluster_dims, smem_size, stream};
+            CHECK_CUTLASS(cutlass::launch_kernel_on_cluster(launch_params, kernel, kernel_params));
+        } else {
+            auto kernel = cutlass::device_kernel<Kernel>;
+            if (smem_size >= 48 * 1024) {
+                CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            }
+            CHECK_CUTLASS(cutlass::kernel_launch<Kernel>(grid_dims, block_dims, smem_size, stream, kernel_params,
+                                               Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl /*launch_with_pdl*/));
         }
-        dim3 cluster_dims(size<0>(ClusterShape{}), size<1>(ClusterShape{}), size<2>(ClusterShape{}));
-        cutlass::ClusterLaunchParams launch_params{grid_dims, block_dims, cluster_dims, smem_size, stream};
-        CHECK_CUTLASS(cutlass::launch_kernel_on_cluster(launch_params, kernel, kernel_params));
+    };
+
+    // Tree attention: force SingleTileScheduler to avoid persistent scheduler deadlock
+    if (params.is_tree && UsePersistentScheduler) {
+        launch_kernel(KernelTag<AttnKernelSingleTile>{});
     } else {
-        auto kernel = cutlass::device_kernel<AttnKernel>;
-        if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-        }
-        // kernel<<<grid_dims, block_dims, smem_size, stream>>>(kernel_params);
-        CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params,
-                                           Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl /*launch_with_pdl*/));
+        launch_kernel(KernelTag<AttnKernel>{});
     }
 }
 
@@ -218,7 +231,7 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
                     static constexpr bool HasQv = HasQV_ && Arch == 90 && !Is_FP8 && kHeadDim == 64 && kHeadDimV >= 256;
                     APPENDKV_SWITCH(params.knew_ptr, AppendKV, [&] {
                         // Only use Cluster if number of tiles along seqlen_q is even and not varlen
-                        CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
+                        CLUSTER_SWITCH(!params.is_tree && cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
                             run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
                         });

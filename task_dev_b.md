@@ -11,7 +11,7 @@
 
 ---
 
-## 任务一：Phase 2b — CUDA forward kernel 🔧 S=128 bf16 全 topology 通过，S>=512 挂起
+## 任务一：Phase 2b — CUDA forward kernel ✅ 全部通过
 
 ### 已完成的修改
 
@@ -52,16 +52,19 @@
 - `compute_block_mask()`: 计算 block-level mask 和 per-Q-block K-block 范围
 - `flash_attn_tree_func()`: Python 入口，调用 `get_tile_size_fwd_sm90` 获取正确 tile size 后做 host 端预计算
 
-#### 7. `hopper/flash_fwd_launch_template.h`: 传递 tree 字段 ✅
+#### 7. `hopper/flash_fwd_launch_template.h`: scheduler 分发 + cluster 禁用 ✅
 - `mainloop_args` 构造中追加 tree 字段，按 `Arguments` struct 的字段顺序
+- 新增 `KernelTag` 结构体和 `AttnKernelSingleTile` 类型，支持运行时 scheduler 分发
+- `params.is_tree` 时强制使用 `SingleTileScheduler`（避免 persistent scheduler 同步问题）
+- **CLUSTER_SWITCH 条件**增加 `!params.is_tree`，tree attention 强制 ClusterM=1（**bug #3 修复**）
 
-#### 8. Forward 正确性测试 🔧 S=128 通过，S>=512 挂起
+#### 8. Forward 正确性测试 ✅ 15/15 bf16 全部通过
 - **测试文件**：`hopper/test_flash_attn_tree.py`
 - Ground truth：从 TreeTopology 生成 `[S,S]` dense mask，float32 手算 `QK^T → mask → softmax → V`
 - `build_dense_tree_mask` 已优化为向量化实现（不再用 O(S²) Python 循环）
-- 参数化：`(S=128, S=512, S=2048)` × `(单节点, 二叉, 深链, 宽扇出)` × `(fp16, bf16)`
-- S=128 bf16 全部 4 个 topology **PASSED**（max_diff ~0.008，符合预期）
-- S=512+ 全部 topology **挂起**（kernel hang，见下方当前阻塞）
+- 参数化：`(S=128, S=512, S=2048)` × `(单节点, 二叉, 深链, 宽扇出)` × `(bf16)`
+- 额外测试：single_node vs causal、MQA、hdim64
+- 所有测试 max_diff ≤ 0.016，符合 bf16 精度预期
 
 #### 9. 自动化工具 ✅
 - `hopper/build_test_tree.sh`: 一键编译+测试脚本（`--test-only`/`--build-only`/`-k` 过滤）
@@ -80,78 +83,24 @@
 - **修复**：`flash_api_stable.cpp` 中设 `params.pack_gqa = false`。GQA 仍可正确工作，只是不做 head packing 优化。
 - **验证**：S=128 bf16 GQA/MQA 测试通过。
 
-### ❌ 当前阻塞：S >= 512 kernel 挂起
+#### Bug #3: ClusterM=2 导致 S>=512 kernel 挂起（已修复）
+- **问题**：`CLUSTER_SWITCH` 条件 `ceil_div(seqlen_q, kBlockM) % 2 == 0` 在 S=512 时为 true（4 blocks），启用 ClusterM=2。Cluster 模式下两个 CTA 通过 multicast TMA + cross-CTA barrier 协作，tree mask 的运行时分支导致两个 CTA 执行路径不一致，触发 barrier 死锁。S=128 不受影响（1 block，条件为 false）。
+- **修复**：`CLUSTER_SWITCH` 条件前增加 `!params.is_tree &&`，tree attention 强制 ClusterM=1。同时强制使用 `SingleTileScheduler` 绕过 persistent scheduler 同步问题。
+- **验证**：S=128/512/2048 bf16 全 topology 通过。
 
-**现象**：S=128（1 个 Q-block, 1 个 K-block）所有 topology 和 dtype 均通过。S=512（4 个 Q-block, 3 个 K-block）kernel 挂起，进程 100% CPU 占用，不返回。
+#### Bug #4: block_mask fully-visible 判定错误导致 S=2048 wide_fanout 精度异常（已修复）
+- **问题**：`compute_block_mask()` 中判定 K-block 是否 "fully visible"（value=2, 免 element mask）时有两个缺陷：
+  1. 使用 "最小可见集"（`min_visible`）而非"所有节点可见集的交集"（`common_visible`）。当 Q-block 跨越 node 边界（包含不同 node 的 token）时，两个 node 可能可见集大小相同但内容不同（如 node 1 看到 {0..817}，node 2 看到 {0..408, 818..1226}），导致用 node 1 的可见集错误地将 sibling 区间标为 fully visible。
+  2. `elif all_vis and k_start < q_start` 条件过于宽松，只要求 K-block 起始在 Q-block 之前就标为 fully visible，但 K-block 可能延伸超过 Q-block 起始行的 causal 限制。
+- **修复**：将 `min_visible` 改为所有节点可见集的**交集** `common_visible`；删除错误的 `elif` 分支，仅保留严格条件 `k_end <= q_start + 1`（即所有 K 列 ≤ Q 首行，无需 causal masking）。
+- **验证**：S=2048 wide_fanout bf16 max_diff 从 0.31 降至 0.008，全部 15 测试通过。
 
-**已排查**：
-- 不是 Python 参考实现慢（`build_dense_tree_mask` 已向量化），挂起发生在 kernel 侧
-- 不是 tree mask 跳过 tile 导致的 producer/consumer 不同步：对于 single_node S=512，所有 Q-block 都有 n_block_max > n_block_min，没有 tile 被跳过
-- Producer 的 `load()` 和 consumer 的 `mma()` 对 tree mask 空范围的 early return 是对称的（都检查 `params.is_tree && n_block_max <= n_block_min`）
-- Consumer for 循环的增量表达式是空的（line 378-379），`get_next_work` 仅在循环体内调用一次，producer/consumer tile 遍历顺序一致
+### ✅ 已排查确认安全的潜在问题
 
-**可能的根因方向**（未完全验证）：
-1. **StaticPersistentTileScheduler + tree mask 交互问题**：non-causal + non-local 路径使用 `StaticPersistentTileScheduler`。多 SM 上 tree mask 的运行时分支可能导致某些 barrier 同步错配。建议用 `CUDA_LAUNCH_BLOCKING=1` + `compute-sanitizer --tool=racecheck` 定位。
-2. **QueryEmpty barrier 未到达**：tree path 的某些分支可能跳过了 `cutlass::arch::NamedBarrier::arrive(QueryEmpty)` 导致 producer 在下一 tile 的 Q 加载时死等。重点检查 IntraWGOverlap path line 1298 的 arrive 是否在所有 tree 分支路径上都能到达。
-3. **warp_scheduler_barrier 问题**：`UseSchedulerBarrier = IntraWGOverlap && ...`，IntraWGOverlap=true 时启用。tree path 内的 `warp_scheduler_barrier_sync/arrive` 调用可能与标准路径不对齐。
-
-**建议修复方向**：
-- **方向 A（推荐）**：强制 tree attention 使用 `SingleTileScheduler` 而非 `StaticPersistentTileScheduler`，绕过 persistent scheduler 的同步复杂性。可在 `flash_fwd_launch_template.h` 中加条件：`params.is_tree` 时选 `SchedulerSingleTile`。但这需要修改编译期模板分发逻辑（可能需要新的 `Is_tree` 模板参数或运行时 if-else）。
-- **方向 B**：在 kernel 中添加 `cute::printf` 调试（参考 `AI/DEBUG_2CTA.md`），用线程保护（`tidx % 128 == 0 && elect_one()`）逐步二分定位挂起点。先在 producer `load()` 入口/出口和 consumer `mma()` 入口/出口打印 `m_block, n_block_min, n_block_max`，确认双方是否一致推进。
-- **方向 C**：改为 `is_causal=true` + tree mask 叠加。`is_causal=true` 使用 `DynamicPersistentTileScheduler`（需分配 `tile_count_semaphore`），但之前尝试发现 causal mask 与 tree mask 叠加有冲突（max_diff=2.55）。如走此路需要在 `TreeMask::apply` 中移除冗余的 causal 判断（`col_global > row_global`），因为 FA3 原生 causal mask 已处理了因果性。
-
-### 编译指南
-
-FA3 编译非常慢（全量 >30 分钟）。测试 tree attention 时可用以下最小化编译，约 3-5 分钟：
-
-```bash
-cd /mnt/yhuai/flash-attention/hopper
-bash build_test_tree.sh           # 编译 + 测试 bf16
-bash build_test_tree.sh --test-only  # 仅测试（Python 改动后用）
-bash build_test_tree.sh --build-only # 仅编译
-bash build_test_tree.sh -k "128-single_node-dtype1"  # 指定测试用例
-```
-
-或手动：
-```bash
-cd /mnt/yhuai/flash-attention/hopper
-
-FLASH_ATTENTION_DISABLE_BACKWARD=TRUE \
-FLASH_ATTENTION_DISABLE_SPLIT=TRUE \
-FLASH_ATTENTION_DISABLE_PAGEDKV=TRUE \
-FLASH_ATTENTION_DISABLE_APPENDKV=TRUE \
-FLASH_ATTENTION_DISABLE_LOCAL=TRUE \
-FLASH_ATTENTION_DISABLE_SOFTCAP=TRUE \
-FLASH_ATTENTION_DISABLE_FP16=TRUE \
-FLASH_ATTENTION_DISABLE_FP8=TRUE \
-FLASH_ATTENTION_DISABLE_VARLEN=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM96=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM192=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM256=TRUE \
-FLASH_ATTENTION_DISABLE_SM80=TRUE \
-FLASH_ATTENTION_DISABLE_HDIMDIFF64=TRUE \
-FLASH_ATTENTION_DISABLE_HDIMDIFF192=TRUE \
-python3 setup.py build_ext --inplace
-```
-
-如果只改 `.cpp` 文件（不改 `.h`/`.hpp`），增量编译仅需 ~10 秒。
-FP16 被禁用，测试时用 `-k "dtype1"` 只跑 bf16：
-```bash
-python3 -m pytest test_flash_attn_tree.py -x -v -k "dtype1"
-```
-
-### 排除的假设
-
-| 假设 | 结论 | 验证方式 |
-|------|------|---------|
-| Cluster (ClusterM=2) 导致错误 | ❌ 排除 | `FLASH_ATTENTION_DISABLE_CLUSTER=TRUE` 编译后仍有同样错误 |
-| `is_causal=true` 可绕过 | ❌ 排除 | 设 `is_causal=true` 后需要 semaphore 且与 tree mask 冲突，实测 max_diff=2.55 |
-| Test reference 代码有误 | ❌ 排除 | reference 使用 dense mask + float32 手算，已修复 GQA repeat 和 mask 设备问题 |
-| Block mask 预计算逻辑有误 | ❌ 排除 | Python 侧 block_mask 值（0/1/2）经 print 验证正确（在正确 kBlockN 下） |
-| kBlockN 不匹配 | ✅ 已修复 | `tile_size.h` 显示 `is_causal=false` + hdim=128 → kBlockN=176，Python 硬编码 128。新增 `get_tile_size_fwd_sm90()` |
-| PackGQA 导致越界 | ✅ 已修复 | PackGQA 扩大 m_block 空间，导致 block_mask/token_to_node 越界。设 `pack_gqa=false` |
-| Producer/consumer tile 遍历不一致 | ❌ 排除 | Consumer for 循环增量为空，`get_next_work` 仅调用一次，与 producer 一致 |
-| Tree mask 跳过 tile 导致 pipeline 不同步 | ❌ 排除（对 single_node） | single_node S=512 所有 Q-block 有效，无 tile 跳过 |
+#### store_zero 未 arrive barrier_O（确认安全）
+- **场景**：当 tree attention Q-block 的 K-block 范围为空时，consumer 走 `store_zero()` 路径，不会 arrive `barrier_O`。
+- **分析**：`ClusterBarrier` 使用 parity 语义（基于 `mbarrier.try_wait.parity` PTX 指令）。`wait(phase)` 在 `current_parity == phase` 时阻塞，在 `current_parity ≠ phase` 时立即通过。空范围 tile 不推进 `work_idx`，因此 `load_tail()` 中的 `wait((work_idx+1)%2)` 仍能立即通过。K/V pipeline stages 也未被 producer 或 consumer 触碰，`producer_tail()` 看到的是初始状态。
+- **结论**：无需修改。且在有效 tree topology 下，每个 Q-block 至少包含自身节点的 token，空范围实际不会发生。
 
 ---
 
@@ -174,7 +123,9 @@ python3 -m pytest test_flash_attn_tree.py -x -v -k "dtype1"
 
 1. **Producer 端 block 跳过** — 修改 producer warp 逻辑，`block_mask=0` 时不发起 TMA load
 2. **Q-block 同 node 快速路径** — warp 内 `__shfl_sync` 广播 node_id，避免重复 ranges 加载
-3. **Benchmark** — 对比 baseline（独立序列 varlen），验证加速比与理论值（`shared_prefix_mask_design.md` §8.3）吻合
+3. **重新评估 persistent scheduler** — 当前 tree attention 强制 SingleTileScheduler，验证是否可在 persistent scheduler 下安全运行（需仔细处理 barrier_O parity 在跨 tile 间的正确性）
+4. **重新评估 ClusterM=2** — 当前强制 ClusterM=1，验证是否可通过同步修复支持 cluster
+5. **Benchmark** — 对比 baseline（独立序列 varlen），验证加速比与理论值（`shared_prefix_mask_design.md` §8.3）吻合
 
 ---
 
@@ -185,13 +136,13 @@ python3 -m pytest test_flash_attn_tree.py -x -v -k "dtype1"
 | `hopper/tree_mask.h` | ✅ 新建 (committed) | TreeMask 结构体，element-level masking |
 | `hopper/flash.h` | ✅ 修改 (committed) | Flash_fwd_params 新增 9 个 tree mask 字段 |
 | `hopper/block.h` | ✅ 修改 (committed) | get_n_block_min_max 支持 q_block_n_range |
-| `hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp` | ✅ 修改 (本次提交) | mma 逻辑 + Arguments/Params struct 字段 |
-| `hopper/flash_fwd_launch_template.h` | ✅ 修改 (本次提交) | mainloop_args 传递 tree 字段 |
+| `hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp` | ✅ 修改 (committed) | mma 逻辑 + Arguments/Params struct 字段 |
+| `hopper/flash_fwd_launch_template.h` | ✅ 修改 (本次提交) | SingleTileScheduler 分发 + cluster 禁用 |
 | `hopper/flash_api.cpp` | ✅ 修改 (committed) | mha_fwd_tree C++ 入口（torch < 2.9 路径） |
-| `hopper/flash_api_stable.cpp` | ✅ 修改 (本次提交) | mha_fwd_tree stable ABI 入口 + pack_gqa=false |
-| `hopper/flash_attn_interface.py` | ✅ 修改 (本次提交) | get_tile_size_fwd_sm90 + 正确 tile size 传递 |
-| `hopper/test_flash_attn_tree.py` | ✅ 新建 (本次提交) | forward 正确性测试（向量化 reference） |
-| `hopper/build_test_tree.sh` | ✅ 新建 (本次提交) | 一键编译+测试脚本 |
+| `hopper/flash_api_stable.cpp` | ✅ 修改 (committed) | mha_fwd_tree stable ABI 入口 + pack_gqa=false |
+| `hopper/flash_attn_interface.py` | ✅ 修改 (本次提交) | block_mask fully-visible 修复 + get_tile_size_fwd_sm90 |
+| `hopper/test_flash_attn_tree.py` | ✅ 新建 (committed) | forward 正确性测试（向量化 reference） |
+| `hopper/build_test_tree.sh` | ✅ 新建 (committed) | 一键编译+测试脚本 |
 | `hopper/flash_bwd.h` | ⏳ 待修改 | backward params |
 | `hopper/mainloop_bwd_sm90_*.hpp` | ⏳ 待修改 | backward tree mask |
 
@@ -206,3 +157,6 @@ python3 -m pytest test_flash_attn_tree.py -x -v -k "dtype1"
 | API 文件选择 | **flash_api_stable.cpp** | torch 2.9.1+ 使用 stable ABI，flash_api.cpp 不被链接 |
 | kBlockM/kBlockN | **Python 侧 `get_tile_size_fwd_sm90` 动态计算** | 必须与 kernel 的 tile_size.h 一致，不能硬编码 |
 | PackGQA | **tree attention 强制关闭** | PackGQA 扩大 m_block 空间导致 block_mask/token_to_node 越界 |
+| Tile scheduler | **tree attention 强制 SingleTileScheduler** | 避免 persistent scheduler 跨 tile barrier 同步复杂性 |
+| Cluster mode | **tree attention 强制 ClusterM=1** | 两个 CTA 的 tree mask 运行时分支导致 cross-CTA barrier 死锁 |
+| block_mask fully-visible | **所有节点可见集的交集** | Q-block 跨 node 边界时，不同 node 可见集可能大小相同但内容不同 |
