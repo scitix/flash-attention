@@ -1267,6 +1267,35 @@ def compute_block_mask(
     nr = node_ranges.cpu()
     nnr = node_num_ranges.cpu().tolist()
 
+    # Precompute per-node visible intervals as Python lists for fast access.
+    N = len(nnr)
+    node_intervals = []  # node_intervals[nid] = [(start, end), ...]
+    for nid in range(N):
+        intervals = []
+        for r in range(nnr[nid]):
+            intervals.append((nr[nid, r, 0].item(), nr[nid, r, 1].item()))
+        node_intervals.append(intervals)
+
+    # Precompute per-node, per-K-block visibility count using prefix sums.
+    # vis_count[nid, kb] = number of positions in K-block kb visible to node nid.
+    # Use a prefix sum array: for each node, build cumulative coverage, then diff at block boundaries.
+    # This avoids repeated _count_visible_in_range calls in the inner loop.
+    k_block_starts = [kb * kBlockN for kb in range(num_k_blocks)]
+    k_block_ends = [min(kb * kBlockN + kBlockN, S) for kb in range(num_k_blocks)]
+    k_block_sizes = [k_block_ends[kb] - k_block_starts[kb] for kb in range(num_k_blocks)]
+
+    # node_vis[nid][kb] = count of visible positions in K-block kb for node nid
+    node_vis = []
+    for nid in range(N):
+        vis = [0] * num_k_blocks
+        for s, e in node_intervals[nid]:
+            for kb in range(num_k_blocks):
+                os_ = max(k_block_starts[kb], s)
+                oe = min(k_block_ends[kb], e)
+                if os_ < oe:
+                    vis[kb] += oe - os_
+        node_vis.append(vis)
+
     block_mask = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.uint8)
     q_block_n_range = torch.zeros(num_q_blocks, 2, dtype=torch.int32)
 
@@ -1274,65 +1303,62 @@ def compute_block_mask(
         q_start = qb * kBlockM
         q_end = min(q_start + kBlockM, S)
 
-        # Collect all nodes in this Q-block
-        nodes_in_qblock = set()
-        for pos in range(q_start, q_end):
-            nodes_in_qblock.add(t2n[pos])
+        # Unique nodes in this Q-block
+        nodes_in_qblock = sorted(set(t2n[q_start:q_end]))
 
-        # Union of all visible intervals for all nodes in this Q-block
+        # Union visibility per K-block: max of individual node visibility counts.
+        # But actually we need: a position is visible if ANY node can see it.
+        # The union count != max(individual counts) in general.
+        # Instead, compute union and intersection via precomputed node_vis.
+
+        # For union: merge all intervals from all nodes, then count per block.
         all_ranges = []
         for nid in nodes_in_qblock:
-            for r in range(nnr[nid]):
-                all_ranges.append((nr[nid, r, 0].item(), nr[nid, r, 1].item()))
+            all_ranges.extend(node_intervals[nid])
         all_ranges.sort()
-        merged = [all_ranges[0]]
-        for s, e in all_ranges[1:]:
-            if s <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-            else:
-                merged.append((s, e))
+        if all_ranges:
+            merged = [list(all_ranges[0])]
+            for s, e in all_ranges[1:]:
+                if s <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([s, e])
+        else:
+            merged = []
 
-        # Compute intersection of visible sets across all nodes in Q-block.
-        # A K-token is "fully visible" only if ALL nodes in the Q-block can see it.
-        common_visible = None
+        # Compute union visibility count per K-block from merged intervals
+        union_vis = [0] * num_k_blocks
+        for s, e in merged:
+            for kb in range(num_k_blocks):
+                os_ = max(k_block_starts[kb], s)
+                oe = min(k_block_ends[kb], e)
+                if os_ < oe:
+                    union_vis[kb] += oe - os_
+
+        # Intersection: min of node visibility counts per K-block.
+        # A K-block is fully visible to ALL nodes iff every node sees ALL positions in it.
+        inter_full = [True] * num_k_blocks
         for nid in nodes_in_qblock:
-            visible = set()
-            for r in range(nnr[nid]):
-                for pos in range(nr[nid, r, 0].item(), nr[nid, r, 1].item()):
-                    visible.add(pos)
-            if common_visible is None:
-                common_visible = visible
-            else:
-                common_visible = common_visible & visible
+            for kb in range(num_k_blocks):
+                if node_vis[nid][kb] < k_block_sizes[kb]:
+                    inter_full[kb] = False
 
         n_min, n_max = num_k_blocks, 0
         for kb in range(num_k_blocks):
-            k_start = kb * kBlockN
-            k_end = min(k_start + kBlockN, S)
-
             # Causality: K-block starts after Q-block ends -> invisible
-            if k_start >= q_end:
+            if k_block_starts[kb] >= q_end:
                 continue
 
-            # Check overlap with merged visible intervals
-            visible_count = 0
-            total_count = k_end - k_start
-            for s, e in merged:
-                os_ = max(k_start, s)
-                oe = min(k_end, e)
-                if os_ < oe:
-                    visible_count += oe - os_
+            visible_count = union_vis[kb]
 
             if visible_count == 0:
                 block_mask[qb, kb] = 0
-            elif visible_count == total_count:
-                # Check if fully visible for ALL rows in Q-block
-                all_vis = all(pos in common_visible for pos in range(k_start, k_end))
+            elif visible_count == k_block_sizes[kb]:
                 # Fully visible (no element mask needed) only if:
                 # 1. All K tokens are in the visible ranges of ALL Q tokens
                 # 2. All K tokens satisfy causality for ALL Q rows:
                 #    max(col) <= min(row) => k_end - 1 <= q_start => k_end <= q_start + 1
-                if all_vis and k_end <= q_start + 1:
+                if inter_full[kb] and k_block_ends[kb] <= q_start + 1:
                     block_mask[qb, kb] = 2
                 else:
                     block_mask[qb, kb] = 1
@@ -1351,6 +1377,59 @@ def compute_block_mask(
     return block_mask, q_block_n_range
 
 
+def precompute_tree_metadata(
+    cu_node_lens: torch.Tensor,         # [N+1], int32
+    node_parent: torch.Tensor,          # [N], int32
+    headdim: int,
+    headdim_v: Optional[int] = None,
+    device: Optional[torch.device] = None,
+) -> dict:
+    """Precompute tree attention metadata (block_mask, ranges, etc.).
+
+    Call this once when the tree topology is known, then pass the result
+    to flash_attn_tree_func via tree_metadata= to skip recomputation.
+
+    Args:
+        cu_node_lens: Cumulative node token lengths [N+1], int32
+        node_parent: Parent node IDs [N], int32 (root = -1)
+        headdim: Head dimension
+        headdim_v: Value head dimension (default: same as headdim)
+        device: Target device (default: cuda)
+
+    Returns:
+        Dictionary with precomputed metadata tensors on the target device.
+    """
+    if headdim_v is None:
+        headdim_v = headdim
+    if device is None:
+        device = torch.device("cuda")
+
+    kBlockM, kBlockN = get_tile_size_fwd_sm90(
+        headdim, headdim_v, is_causal=False, is_local=False
+    )
+
+    node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
+        cu_node_lens, node_parent
+    )
+    token_to_node = compute_token_to_node(cu_node_lens)
+    block_mask_tensor, q_block_n_range = compute_block_mask(
+        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+        kBlockM=kBlockM, kBlockN=kBlockN,
+    )
+
+    N = len(node_parent)
+
+    return {
+        "node_ranges": node_ranges.to(device),
+        "node_num_ranges": node_num_ranges.to(device),
+        "token_to_node": token_to_node.to(device),
+        "block_mask": block_mask_tensor.to(device),
+        "q_block_n_range": q_block_n_range.to(device),
+        "max_depth": max_depth,
+        "num_nodes": N,
+    }
+
+
 def flash_attn_tree_func(
     q: torch.Tensor,                    # [1, S, H, D]
     k: torch.Tensor,                    # [1, S, H_kv, D]
@@ -1360,6 +1439,7 @@ def flash_attn_tree_func(
     softmax_scale: Optional[float] = None,
     softcap: float = 0.0,
     out: Optional[torch.Tensor] = None,
+    tree_metadata: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Tree attention forward using Flash Attention v3 kernel.
 
@@ -1376,6 +1456,8 @@ def flash_attn_tree_func(
         softmax_scale: Scaling factor (default: 1/sqrt(D))
         softcap: Softcap value (default: 0.0, disabled)
         out: Optional pre-allocated output tensor
+        tree_metadata: Optional precomputed metadata from precompute_tree_metadata().
+            When provided, skips expensive block_mask computation.
 
     Returns:
         out: [1, S, H, D_v]
@@ -1384,34 +1466,42 @@ def flash_attn_tree_func(
     q, k = maybe_contiguous(q), maybe_contiguous(k)
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
 
-    # 1. Precompute derived data on CPU
-    headdim = q.shape[-1]
-    headdim_v = v.shape[-1]
-    # Tree attention uses is_causal=false in the kernel, so tile size must match
-    kBlockM, kBlockN = get_tile_size_fwd_sm90(
-        headdim, headdim_v, is_causal=False, is_local=False
-    )
+    if tree_metadata is not None:
+        # Use precomputed metadata
+        node_ranges_gpu = tree_metadata["node_ranges"]
+        node_num_ranges_gpu = tree_metadata["node_num_ranges"]
+        token_to_node_gpu = tree_metadata["token_to_node"]
+        block_mask_gpu = tree_metadata["block_mask"]
+        q_block_n_range_gpu = tree_metadata["q_block_n_range"]
+        max_depth = tree_metadata["max_depth"]
+        N = tree_metadata["num_nodes"]
+    else:
+        # Compute metadata on the fly
+        headdim = q.shape[-1]
+        headdim_v = v.shape[-1]
+        kBlockM, kBlockN = get_tile_size_fwd_sm90(
+            headdim, headdim_v, is_causal=False, is_local=False
+        )
 
-    node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
-        cu_node_lens, node_parent
-    )
-    token_to_node = compute_token_to_node(cu_node_lens)
-    block_mask_tensor, q_block_n_range = compute_block_mask(
-        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
-        kBlockM=kBlockM, kBlockN=kBlockN,
-    )
+        node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
+            cu_node_lens, node_parent
+        )
+        token_to_node = compute_token_to_node(cu_node_lens)
+        block_mask_tensor, q_block_n_range = compute_block_mask(
+            cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+            kBlockM=kBlockM, kBlockN=kBlockN,
+        )
 
-    N = len(node_parent)
+        N = len(node_parent)
 
-    # 2. Move to GPU
-    device = q.device
-    node_ranges_gpu = node_ranges.to(device)
-    node_num_ranges_gpu = node_num_ranges.to(device)
-    token_to_node_gpu = token_to_node.to(device)
-    block_mask_gpu = block_mask_tensor.to(device)
-    q_block_n_range_gpu = q_block_n_range.to(device)
+        device = q.device
+        node_ranges_gpu = node_ranges.to(device)
+        node_num_ranges_gpu = node_num_ranges.to(device)
+        token_to_node_gpu = token_to_node.to(device)
+        block_mask_gpu = block_mask_tensor.to(device)
+        q_block_n_range_gpu = q_block_n_range.to(device)
 
-    # 3. Call C++ kernel
+    # Call C++ kernel
     out_tensor, softmax_lse = flash_attn_3_gpu.fwd_tree(
         q, k, v,
         node_ranges_gpu,

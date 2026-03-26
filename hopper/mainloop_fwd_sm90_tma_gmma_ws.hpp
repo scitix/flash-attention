@@ -800,11 +800,9 @@ struct CollectiveMainloopFwdSm90 {
         auto load_V = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
-            // Note: V loads are NOT skipped even for block_mask=0 blocks.
-            // Skipping V could leave NaN in smem; the subsequent PV GEMM (which uses
-            // V from a *previous* pipeline stage) would compute 0*NaN = NaN, corrupting
-            // the output accumulator.  K loads CAN be skipped safely because the
-            // consumer sets S = -inf for block_mask=0, making P = 0 regardless of K.
+            // Note: we do NOT skip V TMA for tree bm==0 blocks. Even though the consumer
+            // skips PV GEMM for bm==0, the IntraWGOverlap pipeline staggers V by one step,
+            // so a subsequent non-zero block's fwd_step would read V[prev]=NaN → 0*NaN=NaN.
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -1266,19 +1264,62 @@ struct CollectiveMainloopFwdSm90 {
                 // Tree mask path: per-block dispatch based on block_mask value
                 auto tree_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
                 auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
-                auto tree_full_mask_fn = [&](auto& tSrS, int n_block) {
+                // Consumer-side compute skip for fully invisible blocks (bm==0):
+                // - Skip QK GEMM (scores are all -inf regardless of K data)
+                // - Skip PV GEMM when previous P was also zero (consecutive skips)
+                // Pipeline sync (consumer_wait/release) must always run.
+                auto fwd_step_tree_skip = [&](int const n_block, bool skip_pv) {
+                    PipelineState smem_pipe_read_v(smem_pipe_read.index(), smem_pipe_read.phase(), smem_pipe_read.count());
+                    ++smem_pipe_read;
+                    Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+                    if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_k, smem_pipe_read); }
+                    warp_scheduler_barrier_sync();
+                    // Skip QK GEMM: fill scores with -inf directly
                     #pragma unroll
                     for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+                    if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
+                    if constexpr(!HasQv) {
+                        if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_v, smem_pipe_read_v); }
+                    }
+                    if (!skip_pv) {
+                        // Previous P was non-zero: must run PV GEMM to accumulate into O
+                        flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
+                    }
+                    warp_scheduler_barrier_arrive();
+                    warpgroup_wait<1>();
+                    pipeline_k.consumer_release(smem_pipe_read);
+                    // Softmax with all -inf: scores_scale becomes 1.0, state unchanged
+                    scoremod_premask_fn(tSrS);
+                    cute::copy(softmax.template max_get_scale</*Is_first=*/false, /*Check_inf=*/true>(tSrS), scores_scale);
+                    if constexpr (LargeHeadDimV) { store_scales(scores_scale, smem_pipe_read_v.index()); }
+                    softmax.template online_softmax</*Is_first=*/false, /*Check_inf=*/true>(tSrS);
+                    if constexpr (!HasQv) {
+                        warpgroup_wait<0>();
+                        pipeline_v.consumer_release(smem_pipe_read_v);
+                    }
+                    // P = softmax(-inf) = 0
+                    if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
+                    convert_type_out(make_tensor(tSrS.data(), tOrP.layout()), tOrP);
+                    if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
+                    if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
+                    if constexpr (!RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
+                    if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
                 };
+                // Initialize based on first block's bm: if bm==0, P from first iteration is zero.
+                // n_block was already decremented after first iteration, so first block is n_block+1.
+                bool prev_p_is_zero = (tree_mask.get_block_mask_value(m_block, n_block + 1) == 0);
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
                     uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
                     if (bm == 0) {
-                        fwd_step(n_block, tree_full_mask_fn, cute::true_type{} /*check_inf*/);
+                        fwd_step_tree_skip(n_block, /*skip_pv=*/prev_p_is_zero);
+                        prev_p_is_zero = true;
                     } else if (bm == 2) {
                         fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*check_inf*/);
+                        prev_p_is_zero = false;
                     } else {
                         fwd_step(n_block, tree_mask_fn, cute::true_type{} /*check_inf*/);
+                        prev_p_is_zero = false;
                     }
                 }
             } else {
@@ -1386,18 +1427,54 @@ struct CollectiveMainloopFwdSm90 {
                 auto tree_first_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
                 fwd_step(n_block, tree_first_mask_fn, cute::true_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
                 --n_block;
-                // Tree mask: remaining iterations, dispatch per block_mask value
+                // Consumer-side compute skip for non-IntraWGOverlap path:
+                // QK and PV are sequential, so both can be independently skipped.
                 auto tree_mask_fn = [&](auto& tSrS, int n_block) { tree_mask.apply(tSrS, m_block, n_block); };
                 auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
-                auto tree_full_mask_fn = [&](auto& tSrS, int n_block) {
+                auto fwd_step_tree_skip_nonoverlap = [&](int const n_block) {
+                    auto smem_pipe_read_prev = smem_pipe_read;
+                    ++smem_pipe_read;
+                    Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+                    // Wait for K (already completed via complete_transaction), release immediately
+                    consumer_wait(pipeline_k, smem_pipe_read);
+                    // Skip QK GEMM: fill scores with -inf
                     #pragma unroll
                     for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+                    if constexpr (!HasQv) {
+                        warp_scheduler_barrier_arrive();
+                        warpgroup_wait<0>();
+                        pipeline_k.consumer_release(smem_pipe_read);
+                    } else {
+                        pipeline_k.consumer_release(smem_pipe_read);
+                    }
+                    // Softmax with -inf: state unchanged, scores_scale = 1.0
+                    scoremod_premask_fn(tSrS);
+                    Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/false, /*Check_inf=*/true>(tSrS);
+                    if constexpr (LargeHeadDimV) { store_scales(scores_scale, smem_pipe_read_prev.index()); }
+                    softmax.template online_softmax</*Is_first=*/false, /*Check_inf=*/true>(tSrS);
+                    // P = 0 from softmax(-inf)
+                    if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
+                    Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
+                    Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
+                    convert_type_out(tOrP_acc, tOrP);
+                    if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
+                    if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
+                    softmax.rescale_o(tOrO, scores_scale);
+                    if constexpr (!MmaPV_is_RS && !MmaPV_use_RS_WG1) { arrive_on_P_write_barrier(); }
+                    // Wait for V (loaded by producer), release immediately
+                    // Skip PV GEMM: P=0, so 0*V = 0 contribution
+                    if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
+                    warp_scheduler_barrier_sync();
+                    // No PV GEMM
+                    if constexpr (!MmaPV_is_RS && MmaPV_use_RS_WG1) { arrive_on_P_write_barrier(); }
+                    warpgroup_wait<0>();
+                    pipeline_v.consumer_release(smem_pipe_read);
                 };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
                     uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
                     if (bm == 0) {
-                        fwd_step(n_block, tree_full_mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
+                        fwd_step_tree_skip_nonoverlap(n_block);
                     } else if (bm == 2) {
                         fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::false_type{} /*check_inf*/);
                     } else {

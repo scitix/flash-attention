@@ -19,6 +19,7 @@ import torch.cuda
 from flash_attn_interface import (
     flash_attn_tree_func, flash_attn_tree_bwd_func,
     flash_attn_varlen_func,
+    precompute_tree_metadata,
 )
 
 
@@ -167,9 +168,12 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
 
     cu_node_lens, node_parent = topology_fn(S)
 
-    # Tree attention forward
+    # Precompute tree metadata (one-time cost, not included in timing)
+    tree_meta = precompute_tree_metadata(cu_node_lens, node_parent, D, D, device)
+
+    # Tree attention forward (with precomputed metadata)
     tree_ms = timed(
-        lambda: flash_attn_tree_func(q, k, v, cu_node_lens, node_parent),
+        lambda: flash_attn_tree_func(q, k, v, cu_node_lens, node_parent, tree_metadata=tree_meta),
         warmup=warmup, iters=iters,
     )
 

@@ -29,10 +29,9 @@ done
 
 # --- Build ---
 if [[ $DO_BUILD -eq 1 ]]; then
-    echo "=== Building FA3 tree attention (minimal forward, bf16, hdim64+128) ==="
+    echo "=== Building FA3 tree attention (fwd+bwd, bf16, hdim64+128) ==="
     echo "    Started at $(date)"
 
-    FLASH_ATTENTION_DISABLE_BACKWARD=TRUE \
     FLASH_ATTENTION_DISABLE_SPLIT=TRUE \
     FLASH_ATTENTION_DISABLE_PAGEDKV=TRUE \
     FLASH_ATTENTION_DISABLE_APPENDKV=TRUE \
@@ -40,7 +39,6 @@ if [[ $DO_BUILD -eq 1 ]]; then
     FLASH_ATTENTION_DISABLE_SOFTCAP=TRUE \
     FLASH_ATTENTION_DISABLE_FP16=TRUE \
     FLASH_ATTENTION_DISABLE_FP8=TRUE \
-    FLASH_ATTENTION_DISABLE_VARLEN=TRUE \
     FLASH_ATTENTION_DISABLE_HDIM96=TRUE \
     FLASH_ATTENTION_DISABLE_HDIM192=TRUE \
     FLASH_ATTENTION_DISABLE_HDIM256=TRUE \

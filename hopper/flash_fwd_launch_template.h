@@ -207,7 +207,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         }
     };
 
-    // Tree attention: force SingleTileScheduler to avoid persistent scheduler deadlock
+    // Tree attention: force SingleTileScheduler to avoid persistent scheduler sync issues
     if (params.is_tree && UsePersistentScheduler) {
         launch_kernel(KernelTag<AttnKernelSingleTile>{});
     } else {

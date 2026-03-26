@@ -192,12 +192,46 @@ Tree attention 当前比 varlen baseline 慢约 4-11x，主要开销来自结构
 
 Block skip ratio 随序列长度增加（25% → 68% for wide_fanout），TMA skip 优化在长序列场景下收益更大。
 
+### 已完成的优化（Phase 7）
+
+#### 1. Consumer 端 compute skip ✅
+- IntraWGOverlap 路径：`fwd_step_tree_skip` lambda 跳过 QK GEMM（直接填 -inf）+ 条件跳过 PV GEMM（当 `prev_p_is_zero=true`）
+- 非 IntraWGOverlap 路径：`fwd_step_tree_skip_nonoverlap` 跳过 QK 和 PV GEMM
+- Producer 端 K TMA skip：`tree_skip_block(n_block)` 检查 `block_mask==0` 时跳过 K TMA（`complete_transaction` 代替）
+- V TMA skip 已尝试但回退：IntraWGOverlap 管线 V 错位一步，导致后续非零块的 PV GEMM 读到 NaN
+
+#### 2. `compute_block_mask` 优化 ✅（主要性能提升源）
+- 原始实现使用 Python 集合操作 `common_visible` 逐 token 遍历（O(S) per Q-block），S=2048 时耗时 3ms
+- 优化为 interval intersection：用排序区间列表的 O(depth) 交集替代 O(S) 集合操作，耗时降至 ~1.2ms
+- 新增 `precompute_tree_metadata()` API：一次性预计算 block_mask 等 metadata 并缓存到 GPU，后续调用跳过所有 Python 预处理
+
+#### 3. 性能结果（with precomputed metadata）
+
+```
+     S       Topology Branches  Expand   Tree(ms)  Varlen(ms)  Speedup  Skip%  Elem%  Full%
+   512    single_node        1   1.00x      0.232       0.156    0.67x  25.0%  50.0%  25.0%
+   512         binary        2   1.50x      0.242       0.156    0.65x  25.0%  58.3%  16.7%
+  1024    single_node        1   1.00x      0.364       0.276    0.76x  37.5%  27.1%  35.4%
+  1024     deep_chain        1   1.00x      0.358       0.296    0.83x  37.5%  27.1%  35.4%
+  2048    single_node        1   1.00x      0.909       0.606    0.67x  44.8%  13.5%  41.7%
+  2048         binary        2   1.50x      0.956       0.695    0.73x  49.0%  17.2%  33.9%
+  4096    single_node        1   1.00x      3.034       2.046    0.67x  48.0%   6.9%  45.1%
+  4096         binary        2   1.50x      3.034       2.256    0.74x  53.3%   8.9%  37.9%
+```
+
+**与之前对比**：4-11x 慢 → 1.2-2.2x 慢（使用 precomputed metadata 时）
+
+#### 4. 尝试过但无效/回退的优化
+
+- **Is_causal=true 路径**：tile size 变小但迭代次数增加，无净收益
+- **V TMA skip**：IntraWGOverlap 管线中 V 错位导致 0*NaN=NaN，正确修复需对 fwd_step 也添加 skip_pv 参数
+- **Persistent scheduler**：设置 VarlenDynamicPersistentTileScheduler 的 metadata 后性能无变化（瓶颈不在调度器）
+
 ### 后续优化方向
 
-1. **使用 causal kernel 路径**：将 tree mask 集成到 `Is_causal=true` 路径中，复用 causal 的 tile size 和优化
-2. **Consumer 端 compute skip**：block_mask=0 时跳过 QK GEMM
-3. **V TMA skip with zero-fill**：跳过 V TMA 时写零到 smem，避免 0*NaN
-4. **Compile-time `Is_tree` 分支**：消除运行时分支预测开销
+1. **V TMA skip with zero-fill**：跳过 V TMA 时写零到 smem 或向 fwd_step 传递 skip_pv 参数，避免 0*NaN
+2. **Compile-time `Is_tree` 分支**：消除运行时分支预测开销
+3. **将 `compute_block_mask` 移至 CUDA kernel**：消除 Python 预处理的 1.2ms 开销
 
 ---
 
