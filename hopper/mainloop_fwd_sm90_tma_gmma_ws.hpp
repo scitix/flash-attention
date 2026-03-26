@@ -773,8 +773,19 @@ struct CollectiveMainloopFwdSm90 {
             }
         }
 
+        // Tree mask: check if a K/V block should be skipped (block_mask == 0)
+        auto tree_skip_block = [&] (int const n_block) -> bool {
+            return params.is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
+        };
+
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
+            // Tree mask: skip TMA load for invisible blocks, manually complete transaction
+            if (tree_skip_block(n_block)) {
+                cutlass::arch::ClusterTransactionBarrier::complete_transaction(
+                    pipeline_k.producer_get_barrier(smem_pipe_write), 0 /*dst_cta_id*/, TmaTransactionBytesK);
+                return;
+            }
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_K_TMA();
                 copy(params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -789,6 +800,11 @@ struct CollectiveMainloopFwdSm90 {
         auto load_V = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
+            // Note: V loads are NOT skipped even for block_mask=0 blocks.
+            // Skipping V could leave NaN in smem; the subsequent PV GEMM (which uses
+            // V from a *previous* pipeline stage) would compute 0*NaN = NaN, corrupting
+            // the output accumulator.  K loads CAN be skipped safely because the
+            // consumer sets S = -inf for block_mask=0, making P = 0 regardless of K.
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),

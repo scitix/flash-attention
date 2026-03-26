@@ -129,6 +129,20 @@ struct TreeMask {
 
         int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
 
+        // Same-node fast path: if all Q tokens in this block belong to the
+        // same node, pre-load ranges once and skip per-row token_to_node lookup.
+        int const first_row = m_block * kBlockM;
+        int const last_row = min(first_row + kBlockM - 1, seqlen - 1);
+        bool same_node_block = false;
+        if (first_row < seqlen) {
+            int const first_node = token_to_node_ptr[first_row];
+            int const last_node = token_to_node_ptr[last_row];
+            same_node_block = (first_node == last_node);
+            if (same_node_block) {
+                load_node_ranges(first_node);
+            }
+        }
+
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
             // Row always maps to Q position (m_block)
@@ -143,9 +157,11 @@ struct TreeMask {
                 continue;
             }
 
-            // Load visible ranges for this row's node
-            int const node_id = token_to_node_ptr[row_global];
-            load_node_ranges(node_id);
+            // Load visible ranges for this row's node (skipped if same_node_block)
+            if (!same_node_block) {
+                int const node_id = token_to_node_ptr[row_global];
+                load_node_ranges(node_id);
+            }
 
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {

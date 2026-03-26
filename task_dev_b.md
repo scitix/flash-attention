@@ -251,13 +251,148 @@ python3 debug_bwd_precision.py
 
 ---
 
-## 任务三：Phase 5 — 性能优化 ⏳ 待开始
+## 任务三：Phase 5 — 性能优化 ✅ 已完成
 
-1. **Producer 端 block 跳过** — 修改 producer warp 逻辑，`block_mask=0` 时不发起 TMA load
-2. **Q-block 同 node 快速路径** — warp 内 `__shfl_sync` 广播 node_id，避免重复 ranges 加载
-3. **重新评估 persistent scheduler** — 当前 tree attention 强制 SingleTileScheduler，验证是否可在 persistent scheduler 下安全运行（需仔细处理 barrier_O parity 在跨 tile 间的正确性）
-4. **重新评估 ClusterM=2** — 当前强制 ClusterM=1，验证是否可通过同步修复支持 cluster
-5. **Benchmark** — 对比 baseline（独立序列 varlen），验证加速比与理论值（`shared_prefix_mask_design.md` §8.3）吻合
+### 已完成的修改
+
+#### 1. Producer 端 K-block TMA 跳过 ✅
+- **修改文件**：`mainloop_fwd_sm90_tma_gmma_ws.hpp`
+- 在 `load_K` lambda 中添加 `tree_skip_block(n_block)` 检查
+- 当 `block_mask[m_block, n_block] == 0` 时，跳过 TMA copy，改用 `ClusterTransactionBarrier::complete_transaction()` 手动完成 pipeline 事务
+- **仅跳过 K 加载，V 加载保留**：跳过 V 加载会导致 smem 中残留 NaN 数据，后续 PV GEMM 计算 `0 * NaN = NaN` 污染累加器
+- 验证：24/24 测试通过
+
+#### 2. Q-block 同 node 快速路径 ✅
+- **修改文件**：`tree_mask.h`
+- 在 `TreeMask::apply()` 方法中，检查 Q-block 首末行的 node_id 是否相同
+- 若相同（单 node Q-block，常见场景），预加载一次 node_ranges 并跳过逐行 `token_to_node_ptr` 全局内存访问
+- token_to_node 映射单调递增，首末相同保证中间行也相同
+- 验证：24/24 测试通过
+
+#### 3. 重新评估 persistent scheduler ✅ 分析完成，保持 SingleTileScheduler
+- **barrier_O 安全性**：空 tile 不 arrive barrier_O 且不递增 work_idx，parity-based wait 立即通过，安全
+- **QueryEmpty NamedBarrier 风险**：空 tile 跳过 arrive/sync，可能导致后续有效 tile 的 NamedBarrier 状态不一致
+- **结论**：理论上 barrier_O 安全，但 QueryEmpty 有风险。tree attention 通常 batch_size=1、tile 数量少，persistent scheduler 收益有限，保持 SingleTileScheduler
+
+#### 4. 重新评估 ClusterM=2 ✅ 分析完成，保持 ClusterM=1
+- **根本限制**：Cluster 内两个 CTA 处理不同 m_block，其 block_mask 值不同，导致执行路径分歧
+- Cross-CTA barrier（multicast TMA + mbarrier）要求两个 CTA 同步到达，路径分歧导致死锁
+- **结论**：这是架构性约束，无法通过简单同步修复解决，保持 ClusterM=1
+
+#### 5. Benchmark ✅
+- **新增文件**：`hopper/benchmark_tree.py`
+- 对比 tree attention vs FA3 causal attention（forward）
+- 支持多种 topology（single_node, binary, deep_chain, wide_fanout）
+- 显示 block skip ratio、element mask ratio、fully visible ratio
+
+### Benchmark 结果
+
+```
+Tree Attention Benchmark — H=16, H_kv=16, D=128, dtype=bf16
+
+     S       Topology   Tree(ms)  Causal(ms)  Speedup  Skip%  Elem%  Full%   Blocks
+------------------------------------------------------------------------------------------
+   512    single_node      0.588       0.165    0.28x  25.0%  50.0%  25.0%       12
+   512         binary      0.604       0.155    0.26x  25.0%  58.3%  16.7%       12
+   512    wide_fanout      0.796       0.162    0.20x  25.0%  75.0%   0.0%       12
+  1024    single_node      1.352       0.281    0.21x  37.5%  27.1%  35.4%       48
+  1024         binary      1.343       0.243    0.18x  41.7%  33.3%  25.0%       48
+  1024    wide_fanout      1.506       0.241    0.16x  45.8%  41.7%  12.5%       48
+  2048    single_node      4.202       0.568    0.14x  44.8%  13.5%  41.7%      192
+  2048         binary      3.922       0.568    0.14x  49.0%  17.2%  33.9%      192
+  2048    wide_fanout      3.805       0.562    0.15x  60.4%  24.5%  15.1%      192
+  4096    single_node     14.075       1.894    0.13x  48.0%   6.9%  45.1%      768
+  4096         binary     12.637       1.888    0.15x  53.3%   8.9%  37.9%      768
+  4096    wide_fanout     11.356       1.888    0.17x  68.1%  13.0%  18.9%      768
+```
+
+### 性能分析
+
+Tree attention 当前比 FA3 causal 慢约 4-7x，主要开销来自结构性因素：
+
+1. **非 causal kernel**（~2x）：tree attention 使用 `is_causal=false` 路径，tile size 和执行策略不同
+2. **SingleTileScheduler**（~1.5x）：禁用 persistent scheduler 导致更多 kernel launch 开销
+3. **ClusterM=1**（~1.2x）：禁用 cluster 多播 TMA
+4. **运行时 block_mask 检查**：每个 n_block 多一次全局内存读取
+5. **element-level masking**：block_mask=1 的 block 需要逐元素可见性判断
+
+Block skip ratio 随序列长度增加（48% → 68% for wide_fanout），说明 TMA skip 优化在长序列场景下收益更大。
+
+### 后续优化方向
+
+1. **使用 causal kernel 路径**：将 tree mask 集成到 `Is_causal=true` 路径中，复用 causal 的 tile size 和优化
+2. **Consumer 端 compute skip**：当 block_mask=0 时跳过 QK GEMM（需重构 fwd_step 以分离 QK 和 PV GEMM 的流水线）
+3. **V TMA skip with zero-fill**：跳过 V TMA 时写零到 smem，避免 0*NaN 问题
+4. **Compile-time `Is_tree` 分支**：将运行时 `params.is_tree` 改为编译期模板参数，消除分支预测开销
+
+---
+
+## 任务四：Phase 6 — Benchmark 方法论改进 & Varlen 等价性测试 ✅ 代码已完成，待验证
+
+### 背景
+
+原 benchmark 对比的是 tree attention vs `flash_attn_func(causal=True)`，这是不合理的 baseline。Tree attention 的实际替代场景是 Megatron 中的 `flash_attn_varlen_func(causal=True)`，即每个 branch 作为独立序列、shared prefix 被复制到每个 branch 中。Varlen baseline 同时反映了：
+1. prefix 共享带来的**计算量节省**
+2. tree mask 引入的**结构性开销**
+
+参考 Megatron-LM 的调用方式（`/mnt/yhuai/Megatron-LM/megatron/core/transformer/attention.py`），所有 production 路径的 `flash_attn_varlen_func` 均使用 `causal=True`。
+
+### 已完成的修改
+
+#### 1. Varlen 等价性精度测试 ✅（代码完成，待运行验证）
+
+**修改文件**：`hopper/test_flash_attn_tree.py`
+
+新增辅助函数：
+- `get_leaf_branches()`: 从 tree topology 提取每个叶子节点的 root-to-leaf 路径
+- `expand_tree_to_varlen()`: 将 tree 输入展开为 varlen packed 格式（prefix 按 branch 复制）
+  - 输入: `[1, S, H, D]` tree tensor + topology → 输出: `[total_tokens, H, D]` packed tensor + `cu_seqlens`
+
+新增测试：
+- `test_flash_attn_tree_fwd_vs_varlen`: Forward 等价性（4 topologies × 2 seqlens × bf16 = 8 cases）
+  - 对比 tree output vs varlen output（逐 branch 位置映射）
+- `test_flash_attn_tree_bwd_vs_varlen`: Backward 等价性（同参数 8 cases）
+
+**Backward 等价性的关键推导**：
+
+prefix token 在 varlen 中被复制到每个 branch。dOut 映射规则：
+- prefix 的 dOut **只分配给第一个 branch**，其他 branch 的 prefix 位置 dOut=0
+- branch 特有 token 的 dOut 正常分配
+
+这保证了：
+- `dQ_prefix`: 只有第一个 branch 贡献（与 tree 的单次计算一致）
+- `dK/dV_prefix`: 所有 branch 贡献各自的 branch→prefix 部分，加上第一个 branch 的 prefix→prefix 部分。求和后与 tree 一致
+- `dQ/dK/dV_branch`: 直接匹配（branch token 只出现在一个 branch 中）
+
+梯度聚合使用 `index_add_`（float32 精度）将 varlen 的逐 branch 梯度按原始 token 位置累加。
+
+#### 2. Benchmark 改用 varlen baseline ✅（代码完成，待运行验证）
+
+**修改文件**：`hopper/benchmark_tree.py`（重写）
+
+改动：
+- Baseline 从 `flash_attn_func(causal=True)` 改为 `flash_attn_varlen_func(causal=True)`（prefix 展开）
+- 新增指标：`Branches`（叶子数）、`Expand`（varlen token 膨胀比 = total_varlen_tokens / S）
+- Backward 计时：通过 (fwd+bwd) - fwd 估算 varlen backward 耗时
+- 保留 block mask 统计（Skip%/Elem%/Full%）
+
+### 待后续开发者完成
+
+1. **编译并运行测试**：
+   ```bash
+   cd hopper && bash build_test_tree.sh
+   python3 -m pytest test_flash_attn_tree.py -x -v -s -k "varlen"
+   ```
+
+2. **运行 benchmark 并记录结果**：
+   ```bash
+   cd hopper && python benchmark_tree.py --seqlens 512 1024 2048 4096
+   cd hopper && python benchmark_tree.py --bwd --seqlens 512 1024 2048
+   ```
+
+3. **根据 benchmark 结果更新上方 "Benchmark 结果" 小节**（当前数据是旧 baseline 的）
+
+4. **验证 varlen backward 的 autograd 路径是否正常工作**：`flash_attn_varlen_func` 走 `FlashAttnVarlenFunc.apply` autograd Function，理论上支持 backward，但未经 tree 场景实测
 
 ---
 
@@ -280,6 +415,8 @@ python3 debug_bwd_precision.py
 | `hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp` | ✅ 修改 (committed) | backward tree mask 集成 |
 | `hopper/flash_bwd_launch_template.h` | ✅ 修改 (committed) | backward mainloop_args tree 字段透传 |
 | `hopper/debug_bwd_precision.py` | ✅ 新建 (committed) | backward 精度对照实验脚本 |
+| `hopper/benchmark_tree.py` | ✅ 重写 (uncommitted) | benchmark 改用 varlen baseline |
+| `hopper/test_flash_attn_tree.py` | ✅ 修改 (uncommitted) | 新增 varlen 等价性精度测试 |
 
 ## 关键设计决策记录
 

@@ -12,7 +12,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flash_attn_interface import flash_attn_tree_func, flash_attn_tree_bwd_func
+from flash_attn_interface import (
+    flash_attn_tree_func, flash_attn_tree_bwd_func, flash_attn_varlen_func,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -550,3 +552,229 @@ def test_flash_attn_tree_backward_hdim64(dtype):
     assert dq_diff <= atol
     assert dk_diff <= atol
     assert dv_diff <= atol
+
+
+# ---------------------------------------------------------------------------
+# Varlen equivalence helpers
+# ---------------------------------------------------------------------------
+
+def get_leaf_branches(cu_node_lens, node_parent):
+    """Get root-to-leaf paths for each leaf node in the tree.
+
+    Returns list of (leaf_id, [global_token_indices_root_to_leaf]).
+    """
+    cu = cu_node_lens.tolist()
+    par = node_parent.tolist()
+    N = len(par)
+
+    children = [[] for _ in range(N)]
+    for i in range(N):
+        if par[i] >= 0:
+            children[par[i]].append(i)
+
+    leaves = [i for i in range(N) if not children[i]]
+
+    branches = []
+    for leaf in leaves:
+        path = []
+        cur = leaf
+        while cur != -1:
+            path.append(cur)
+            cur = par[cur]
+        path.reverse()  # root to leaf order
+
+        indices = []
+        for node in path:
+            indices.extend(range(cu[node], cu[node + 1]))
+        branches.append((leaf, indices))
+
+    return branches
+
+
+def expand_tree_to_varlen(q, k, v, cu_node_lens, node_parent):
+    """Expand tree into varlen packed format: one causal sequence per leaf branch.
+
+    Prefix tokens are duplicated for each branch that includes them.
+
+    Args:
+        q, k, v: [1, S, H, D] tree attention inputs
+        cu_node_lens, node_parent: tree topology
+
+    Returns:
+        q_packed, k_packed, v_packed: [total_tokens, H, D] / [total_tokens, H_kv, D]
+        cu_seqlens: [num_branches+1], int32, on same device as q
+        max_seqlen: int
+        branches: list of (leaf_id, [global_token_indices])
+    """
+    branches = get_leaf_branches(cu_node_lens, node_parent)
+
+    q_2d = q.squeeze(0)  # [S, H, D]
+    k_2d = k.squeeze(0)
+    v_2d = v.squeeze(0)
+
+    q_parts, k_parts, v_parts = [], [], []
+    cu = [0]
+
+    for _leaf, indices in branches:
+        idx = torch.tensor(indices, dtype=torch.long, device=q.device)
+        q_parts.append(q_2d[idx])
+        k_parts.append(k_2d[idx])
+        v_parts.append(v_2d[idx])
+        cu.append(cu[-1] + len(indices))
+
+    q_packed = torch.cat(q_parts, dim=0)
+    k_packed = torch.cat(k_parts, dim=0)
+    v_packed = torch.cat(v_parts, dim=0)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=q.device)
+    max_seqlen = max(len(idx) for _, idx in branches)
+
+    return q_packed, k_packed, v_packed, cu_seqlens, max_seqlen, branches
+
+
+# ---------------------------------------------------------------------------
+# Varlen equivalence tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["single_node", "binary", "deep_chain", "wide_fanout"])
+@pytest.mark.parametrize("seqlen", [128, 512])
+def test_flash_attn_tree_fwd_vs_varlen(seqlen, topology, dtype):
+    """Tree attention forward should match varlen causal with expanded prefix."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 4
+    nheads_kv = 2  # GQA
+    d = 128
+
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    # Tree forward
+    out_tree, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+
+    # Varlen forward
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+    with torch.no_grad():
+        result = flash_attn_varlen_func(
+            q_p, k_p, v_p, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+            softmax_scale=softmax_scale, causal=True,
+        )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    # Compare per-branch: tree output vs varlen output at corresponding positions
+    max_diff = 0.0
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        tree_branch = out_tree[0, global_idx]   # [branch_len, H, D]
+        vl_branch = out_vl[start:end]           # [branch_len, H, D]
+        diff = (tree_branch - vl_branch).abs().max().item()
+        max_diff = max(max_diff, diff)
+
+    print(f"\n[fwd_vs_varlen {topology}, S={S}, {dtype}] max diff: {max_diff:.6f}")
+
+    fwd_atol = 2 * (out_tree + 0.3 - 0.3 - out_tree).abs().max().item()
+    atol = max(fwd_atol, 1e-3)
+    assert max_diff <= atol, f"Tree vs varlen fwd diff: {max_diff:.6f} > atol {atol:.6f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["single_node", "binary", "deep_chain", "wide_fanout"])
+@pytest.mark.parametrize("seqlen", [128, 512])
+def test_flash_attn_tree_bwd_vs_varlen(seqlen, topology, dtype):
+    """Tree attention backward should match varlen causal backward with prefix grad accumulation.
+
+    Key insight for dOut mapping: prefix tokens appear in multiple varlen branches,
+    but the real dOut is assigned to only ONE branch (the first). This ensures:
+      - dQ_prefix: only one branch contributes (matches tree's single computation)
+      - dK/dV_prefix: all branches contribute their branch-specific parts,
+        plus the one branch with real prefix dOut contributes the prefix-to-prefix part
+      - Summing across branches recovers the tree gradient exactly.
+    """
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 4
+    nheads_kv = 2  # GQA
+    d = 128
+
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    # --- Tree forward + backward ---
+    out_tree, lse_tree = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+    dout = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    dq_tree, dk_tree, dv_tree = flash_attn_tree_bwd_func(
+        dout, q, k, v, out_tree, lse_tree,
+        cu_node_lens, node_parent, softmax_scale=softmax_scale,
+    )
+
+    # --- Varlen forward + backward ---
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+
+    q_vl = q_p.detach().clone().requires_grad_(True)
+    k_vl = k_p.detach().clone().requires_grad_(True)
+    v_vl = v_p.detach().clone().requires_grad_(True)
+
+    result = flash_attn_varlen_func(
+        q_vl, k_vl, v_vl, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+        softmax_scale=softmax_scale, causal=True,
+    )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    # Build varlen dout: prefix dout assigned to FIRST branch only, 0 for later copies
+    dout_vl = torch.zeros_like(out_vl)
+    assigned = torch.zeros(S, dtype=torch.bool)
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        for local_pos, global_pos in enumerate(indices):
+            if not assigned[global_pos]:
+                dout_vl[start + local_pos] = dout[0, global_pos]
+                assigned[global_pos] = True
+            # else: stays 0 (prefix already assigned to earlier branch)
+
+    out_vl.backward(dout_vl)
+
+    # Accumulate varlen gradients back to original token positions (float32 for precision)
+    dq_mapped = torch.zeros(S, nheads, d, device=device, dtype=torch.float32)
+    dk_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+    dv_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        dq_mapped.index_add_(0, global_idx, q_vl.grad[start:end].float())
+        dk_mapped.index_add_(0, global_idx, k_vl.grad[start:end].float())
+        dv_mapped.index_add_(0, global_idx, v_vl.grad[start:end].float())
+
+    # Compare
+    dq_diff = (dq_tree.squeeze(0).float() - dq_mapped).abs().max().item()
+    dk_diff = (dk_tree.squeeze(0).float() - dk_mapped).abs().max().item()
+    dv_diff = (dv_tree.squeeze(0).float() - dv_mapped).abs().max().item()
+    print(f"\n[bwd_vs_varlen {topology}, S={S}, {dtype}] dq: {dq_diff:.6f}, dk: {dk_diff:.6f}, dv: {dv_diff:.6f}")
+
+    atol = 0.05  # bf16 backward tolerance (consistent with existing bwd tests)
+    assert dq_diff <= atol, f"dq diff: {dq_diff:.6f}"
+    assert dk_diff <= atol, f"dk diff: {dk_diff:.6f}"
+    assert dv_diff <= atol, f"dv diff: {dv_diff:.6f}"
