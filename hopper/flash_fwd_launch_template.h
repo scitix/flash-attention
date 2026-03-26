@@ -129,7 +129,11 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.kv_batch_idx,
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k,
-        params.leftpad_k, params.seqlens_rotary
+        params.leftpad_k, params.seqlens_rotary,
+        // Tree mask fields
+        params.node_ranges, params.node_num_ranges, params.token_to_node,
+        reinterpret_cast<uint8_t const*>(params.block_mask), params.q_block_n_range,
+        params.max_depth, params.num_k_blocks, params.is_tree
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.o_ptr),

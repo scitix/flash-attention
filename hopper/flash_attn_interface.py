@@ -1214,6 +1214,34 @@ def compute_token_to_node(
     return token_to_node
 
 
+def get_tile_size_fwd_sm90(headdim, headdim_v=None, is_causal=False, is_local=False,
+                           paged_kv_non_TMA=False):
+    """Replicate tile_size_fwd_sm90 from tile_size.h for 16-bit types (element_size=2).
+
+    Returns (kBlockM, kBlockN).
+    """
+    if headdim_v is None:
+        headdim_v = headdim
+    if headdim <= 64:
+        if headdim_v == 512:
+            return (64, 64)
+        elif headdim_v == 256:
+            return (128, 96)
+        else:
+            use_blockN_128 = is_causal or is_local or paged_kv_non_TMA
+            return (192, 128 if use_blockN_128 else 192)
+    elif headdim <= 96:
+        return (192, 128 if (is_local or paged_kv_non_TMA) else 144)
+    elif headdim <= 128:
+        use_blockN_128 = is_causal or is_local or paged_kv_non_TMA
+        return (128, 128 if use_blockN_128 else 176)
+    elif headdim <= 192:
+        kBlockN = 96 if (paged_kv_non_TMA or is_local) else (128 if headdim_v <= 128 else 112)
+        return (128, kBlockN)
+    else:
+        return (128, 64 if is_local else 80)
+
+
 def compute_block_mask(
     cu_node_lens: torch.Tensor,    # [N+1], int32
     node_parent: torch.Tensor,     # [N], int32
@@ -1355,12 +1383,20 @@ def flash_attn_tree_func(
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
 
     # 1. Precompute derived data on CPU
+    headdim = q.shape[-1]
+    headdim_v = v.shape[-1]
+    # Tree attention uses is_causal=false in the kernel, so tile size must match
+    kBlockM, kBlockN = get_tile_size_fwd_sm90(
+        headdim, headdim_v, is_causal=False, is_local=False
+    )
+
     node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
         cu_node_lens, node_parent
     )
     token_to_node = compute_token_to_node(cu_node_lens)
     block_mask_tensor, q_block_n_range = compute_block_mask(
-        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node
+        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+        kBlockM=kBlockM, kBlockN=kBlockN,
     )
 
     N = len(node_parent)

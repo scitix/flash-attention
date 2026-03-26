@@ -397,6 +397,15 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const* const seqlens_rotary = nullptr;
+        // Tree mask fields
+        int const* const node_ranges = nullptr;
+        int const* const node_num_ranges = nullptr;
+        int const* const token_to_node = nullptr;
+        uint8_t const* const block_mask = nullptr;
+        int const* const q_block_n_range = nullptr;
+        int max_depth = 0;
+        int num_k_blocks = 0;
+        bool is_tree = false;
     };
 
     // Device side kernel params
@@ -454,6 +463,15 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const *const seqlens_rotary = nullptr;
+        // Tree mask fields
+        int const* const node_ranges = nullptr;
+        int const* const node_num_ranges = nullptr;
+        int const* const token_to_node = nullptr;
+        uint8_t const* const block_mask = nullptr;
+        int const* const q_block_n_range = nullptr;
+        int max_depth = 0;
+        int num_k_blocks = 0;
+        bool is_tree = false;
     };
 
     static Params
@@ -565,7 +583,10 @@ struct CollectiveMainloopFwdSm90 {
                 !Split ? 1 : args.num_splits,
                 args.kv_batch_idx,
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
-                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary};
+                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
+                args.node_ranges, args.node_num_ranges, args.token_to_node,
+                args.block_mask, args.q_block_n_range,
+                args.max_depth, args.num_k_blocks, args.is_tree};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
