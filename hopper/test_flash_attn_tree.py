@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flash_attn_interface import flash_attn_tree_func
+from flash_attn_interface import flash_attn_tree_func, flash_attn_tree_bwd_func
 
 
 # ---------------------------------------------------------------------------
@@ -368,3 +368,185 @@ def test_flash_attn_tree_hdim64(dtype):
     atol = max(fwd_atol, 1e-3)
     print(f"\n[hdim64 wide_fanout, S={actual_S}, {dtype}] max diff: {max_diff:.6f}")
     assert max_diff <= atol
+
+
+# ---------------------------------------------------------------------------
+# Backward reference
+# ---------------------------------------------------------------------------
+
+def attention_bwd_ref_with_mask(q, k, v, mask, softmax_scale):
+    """Compute reference backward (dq, dk, dv) using autograd on dense-mask attention.
+
+    Args:
+        q: [1, S, H, D] with requires_grad=True
+        k: [1, S, H_kv, D] with requires_grad=True
+        v: [1, S, H_kv, D_v] with requires_grad=True
+        mask: [S, S] bool
+        softmax_scale: float
+
+    Returns:
+        out: [1, S, H, D_v]
+        dq, dk, dv: gradients with same shapes as q, k, v
+    """
+    S = q.shape[1]
+    H = q.shape[2]
+    H_kv = k.shape[2]
+
+    # Expand GQA
+    repeat_factor = H // H_kv
+    if repeat_factor > 1:
+        k_exp = k.repeat_interleave(repeat_factor, dim=2)
+        v_exp = v.repeat_interleave(repeat_factor, dim=2)
+    else:
+        k_exp = k
+        v_exp = v
+
+    q_f = q.float().squeeze(0).permute(1, 0, 2)  # [H, S, D]
+    k_f = k_exp.float().squeeze(0).permute(1, 0, 2)
+    v_f = v_exp.float().squeeze(0).permute(1, 0, 2)
+
+    q_f.requires_grad_(True)
+    k_f.requires_grad_(True)
+    v_f.requires_grad_(True)
+
+    scores = torch.bmm(q_f, k_f.transpose(1, 2)) * softmax_scale
+    mask_expanded = mask.to(q.device).unsqueeze(0).expand(H, -1, -1)
+    scores = scores.masked_fill(~mask_expanded, float("-inf"))
+
+    attn = torch.softmax(scores, dim=-1)
+    attn = attn.nan_to_num(0.0)
+    out_f = torch.bmm(attn, v_f)  # [H, S, D_v]
+
+    # Generate random dout for backward
+    dout = torch.randn_like(out_f)
+    out_f.backward(dout)
+
+    dq_ref = q_f.grad.permute(1, 0, 2).unsqueeze(0)  # [1, S, H, D]
+    dk_ref_exp = k_f.grad.permute(1, 0, 2).unsqueeze(0)  # [1, S, H, D]
+    dv_ref_exp = v_f.grad.permute(1, 0, 2).unsqueeze(0)  # [1, S, H, D_v]
+
+    # Contract GQA: sum expanded heads back to kv heads
+    if repeat_factor > 1:
+        dk_ref = dk_ref_exp.view(1, S, H_kv, repeat_factor, -1).sum(dim=3)
+        dv_ref = dv_ref_exp.view(1, S, H_kv, repeat_factor, -1).sum(dim=3)
+    else:
+        dk_ref = dk_ref_exp
+        dv_ref = dv_ref_exp
+
+    out_result = out_f.permute(1, 0, 2).unsqueeze(0)  # [1, S, H, D_v]
+    dout_result = dout.permute(1, 0, 2).unsqueeze(0)  # [1, S, H, D_v]
+
+    return out_result, dout_result, dq_ref, dk_ref, dv_ref
+
+
+# ---------------------------------------------------------------------------
+# Backward Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["single_node", "binary", "deep_chain", "wide_fanout"])
+@pytest.mark.parametrize("seqlen", [128, 512])
+def test_flash_attn_tree_backward(seqlen, topology, dtype):
+    """Test tree attention backward (dq, dk, dv) against dense-mask reference."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 4
+    nheads_kv = 2  # GQA
+    d = 128
+    batch_size = 1
+
+    factory = TOPOLOGY_FACTORIES[topology]
+    cu_node_lens, node_parent = factory(seqlen)
+    actual_S = cu_node_lens[-1].item()
+
+    q = torch.randn(batch_size, actual_S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, actual_S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, actual_S, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    # --- Reference backward ---
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)
+    out_ref, dout_ref, dq_ref, dk_ref, dv_ref = attention_bwd_ref_with_mask(
+        q, k, v, mask, softmax_scale
+    )
+
+    # --- Flash Attention forward ---
+    out_fa, lse_fa = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+
+    # --- Flash Attention backward ---
+    dout_gpu = dout_ref.to(device).to(dtype)
+    dq_fa, dk_fa, dv_fa = flash_attn_tree_bwd_func(
+        dout_gpu, q, k, v, out_fa, lse_fa,
+        cu_node_lens, node_parent,
+        softmax_scale=softmax_scale,
+    )
+
+    # --- Compare ---
+    dq_ref_dtype = dq_ref.to(dtype).to(device)
+    dk_ref_dtype = dk_ref.to(dtype).to(device)
+    dv_ref_dtype = dv_ref.to(dtype).to(device)
+
+    dq_diff = (dq_fa - dq_ref_dtype).abs().max().item()
+    dk_diff = (dk_fa - dk_ref_dtype).abs().max().item()
+    dv_diff = (dv_fa - dv_ref_dtype).abs().max().item()
+    print(f"\n[bwd {topology}, S={actual_S}, {dtype}] dq max diff: {dq_diff:.6f}, dk: {dk_diff:.6f}, dv: {dv_diff:.6f}")
+
+    atol = 0.05  # bf16 backward tolerance (dv typically ~0.03 due to bf16 rounding)
+    assert dq_diff <= atol, f"dq max diff too large: {dq_diff:.6f}"
+    assert dk_diff <= atol, f"dk max diff too large: {dk_diff:.6f}"
+    assert dv_diff <= atol, f"dv max diff too large: {dv_diff:.6f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_flash_attn_tree_backward_hdim64(dtype):
+    """Test backward with head_dim=64."""
+    device = "cuda"
+    torch.manual_seed(99)
+
+    S = 256
+    nheads = 4
+    nheads_kv = 2
+    d = 64
+
+    cu_node_lens, node_parent = make_binary_tree(S)
+    actual_S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, actual_S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)
+    out_ref, dout_ref, dq_ref, dk_ref, dv_ref = attention_bwd_ref_with_mask(
+        q, k, v, mask, softmax_scale
+    )
+
+    out_fa, lse_fa = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+
+    dout_gpu = dout_ref.to(device).to(dtype)
+    dq_fa, dk_fa, dv_fa = flash_attn_tree_bwd_func(
+        dout_gpu, q, k, v, out_fa, lse_fa,
+        cu_node_lens, node_parent,
+        softmax_scale=softmax_scale,
+    )
+
+    dq_ref_dtype = dq_ref.to(dtype).to(device)
+    dk_ref_dtype = dk_ref.to(dtype).to(device)
+    dv_ref_dtype = dv_ref.to(dtype).to(device)
+
+    dq_diff = (dq_fa - dq_ref_dtype).abs().max().item()
+    dk_diff = (dk_fa - dk_ref_dtype).abs().max().item()
+    dv_diff = (dv_fa - dv_ref_dtype).abs().max().item()
+    print(f"\n[bwd hdim64, S={actual_S}, {dtype}] dq: {dq_diff:.6f}, dk: {dk_diff:.6f}, dv: {dv_diff:.6f}")
+
+    atol = 0.05  # bf16 backward tolerance
+    assert dq_diff <= atol
+    assert dk_diff <= atol
+    assert dv_diff <= atol

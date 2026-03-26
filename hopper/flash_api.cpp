@@ -169,9 +169,11 @@ void set_params_fprop(Flash_fwd_params &params,
     params.token_to_node = nullptr;
     params.block_mask = nullptr;
     params.q_block_n_range = nullptr;
+    params.n_block_m_range = nullptr;
     params.max_depth = 0;
     params.num_nodes = 0;
     params.num_k_blocks = 0;
+    params.num_m_blocks = 0;
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL
         TORCH_CHECK(!params.is_local, "This flash attention build does not support local attention.");

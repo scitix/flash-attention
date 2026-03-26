@@ -23,8 +23,10 @@ struct NodeRanges {
     int2 ranges[kMaxTreeDepth];  // (start, end) pairs
 };
 
-template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma>
+template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB_ = false>
 struct TreeMask {
+
+    static constexpr bool SwapAB = SwapAB_;
 
     int const thread_idx;
     int const seqlen;  // flattened sequence length
@@ -98,34 +100,39 @@ struct TreeMask {
     }
 
     // Element-level masking, signature aligned with Mask::apply for drop-in use.
+    // SwapAB support: when SwapAB=true (backward SdP_swapAB), the accumulator layout
+    // is transposed. We use Row/Col indices to correctly map to Q (M) and K (N) positions.
     template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS,
                int const m_block, int const n_block) {
         static_assert(Layout::rank == 3, "Only support 3D Tensor");
 
+        static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
+
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
         auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
 
         Tensor cS = cute::make_identity_tensor(
-            Shape<Int<kBlockM>, Int<kBlockN>>{});
+            Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
         Tensor tScS = thread_mma.partition_C(cS);
         Tensor tSrS_rowcol = make_tensor(
             tSrS.data(),
-            flash::convert_layout_acc_rowcol(tSrS.layout()));
+            flash::convert_layout_acc_rowcol<SwapAB>(tSrS.layout()));
         Tensor tScS_rowcol = make_tensor(
             tScS.data(),
-            flash::convert_layout_acc_rowcol(tScS.layout()));
+            flash::convert_layout_acc_rowcol<SwapAB>(tScS.layout()));
         Tensor t0ScS = thread0_mma.partition_C(cS);
         Tensor t0ScS_rowcol = make_tensor(
             t0ScS.data(),
-            flash::convert_layout_acc_rowcol(t0ScS.layout()));
+            flash::convert_layout_acc_rowcol<SwapAB>(t0ScS.layout()));
 
-        int const thread_col_offset = get<1>(tScS_rowcol(_0{}, _0{}));
+        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
 
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
-            int const row_global = get<0>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            // Row always maps to Q position (m_block)
+            int const row_global = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
 
             // Out-of-bounds row: mask entire row
             if (row_global >= seqlen) {
@@ -142,7 +149,8 @@ struct TreeMask {
 
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                int const col_global = int(get<1>(t0ScS_rowcol(_0{}, n)))
+                // Col always maps to K position (n_block)
+                int const col_global = int(get<Col>(t0ScS_rowcol(_0{}, n)))
                                        + thread_col_offset
                                        + n_block * kBlockN;
 

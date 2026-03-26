@@ -1427,3 +1427,163 @@ def flash_attn_tree_func(
     )
 
     return out_tensor, softmax_lse
+
+
+def get_tile_size_bwd_sm90(headdim, headdim_v=None, is_causal=False, is_local=False, softcap=0.0):
+    """Replicate backward tile sizes from flash_bwd_launch_template.h for SM90.
+
+    Returns (kBlockM, kBlockN).
+    """
+    if headdim_v is None:
+        headdim_v = headdim
+    head_size_rounded = max(headdim, headdim_v)
+    # round_up_headdim equivalent
+    if head_size_rounded <= 32:
+        head_size_rounded = 32
+    elif head_size_rounded <= 64:
+        head_size_rounded = 64
+    elif head_size_rounded <= 96:
+        head_size_rounded = 96
+    elif head_size_rounded <= 128:
+        head_size_rounded = 128
+    elif head_size_rounded <= 192:
+        head_size_rounded = 192
+    else:
+        head_size_rounded = 256
+
+    if head_size_rounded <= 64:
+        kBlockM = 96 if (is_causal and softcap > 0.0) else 128
+    elif head_size_rounded <= 96:
+        kBlockM = 64
+    elif head_size_rounded <= 128:
+        kBlockM = 64 if (is_causal or is_local or softcap > 0.0) else 80
+    else:
+        kBlockM = 64
+
+    if head_size_rounded <= 128:
+        kBlockN = 128
+    elif head_size_rounded <= 192:
+        kBlockN = 96
+    else:
+        kBlockN = 80
+
+    return kBlockM, kBlockN
+
+
+def compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks):
+    """Compute per K-block Q-block range from block_mask.
+
+    For each K-block, find the [min, max) range of Q-blocks that have
+    non-zero block_mask entries.
+
+    Args:
+        block_mask: [num_q_blocks, num_k_blocks], uint8
+        num_q_blocks: int
+        num_k_blocks: int
+
+    Returns:
+        n_block_m_range: [num_k_blocks, 2], int32
+    """
+    n_block_m_range = torch.zeros(num_k_blocks, 2, dtype=torch.int32)
+    for kb in range(num_k_blocks):
+        m_min, m_max = num_q_blocks, 0
+        for qb in range(num_q_blocks):
+            if block_mask[qb, kb] > 0:
+                m_min = min(m_min, qb)
+                m_max = max(m_max, qb + 1)
+        if m_min >= m_max:
+            m_min, m_max = 0, 0
+        n_block_m_range[kb, 0] = m_min
+        n_block_m_range[kb, 1] = m_max
+    return n_block_m_range
+
+
+def flash_attn_tree_bwd_func(
+    dout: torch.Tensor,                 # [1, S, H, D_v]
+    q: torch.Tensor,                    # [1, S, H, D]
+    k: torch.Tensor,                    # [1, S, H_kv, D]
+    v: torch.Tensor,                    # [1, S, H_kv, D_v]
+    out: torch.Tensor,                  # [1, S, H, D_v]
+    softmax_lse: torch.Tensor,          # [1, H, S]
+    cu_node_lens: torch.Tensor,         # [N+1], int32
+    node_parent: torch.Tensor,          # [N], int32
+    softmax_scale: Optional[float] = None,
+    softcap: float = 0.0,
+    deterministic: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tree attention backward using Flash Attention v3 kernel.
+
+    Args:
+        dout: Gradient of output, shape [1, S, H, D_v]
+        q, k, v: Original inputs from forward
+        out: Forward output
+        softmax_lse: Log-sum-exp from forward, shape [1, H, S]
+        cu_node_lens: Cumulative node token lengths [N+1], int32
+        node_parent: Parent node IDs [N], int32 (root = -1)
+        softmax_scale: Scaling factor (default: 1/sqrt(D))
+        softcap: Softcap value (default: 0.0)
+        deterministic: Use deterministic backward (default: False)
+
+    Returns:
+        dq: [1, S, H, D]
+        dk: [1, S, H_kv, D]
+        dv: [1, S, H_kv, D_v]
+    """
+    q, k = maybe_contiguous(q), maybe_contiguous(k)
+    v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
+    dout = maybe_contiguous(dout)
+    out = maybe_contiguous(out)
+
+    headdim = q.shape[-1]
+    headdim_v = v.shape[-1]
+
+    # Backward tile sizes (tree = non-causal, non-local)
+    kBlockM, kBlockN = get_tile_size_bwd_sm90(headdim, headdim_v)
+
+    # Precompute tree mask data (same as forward but also compute n_block_m_range)
+    node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
+        cu_node_lens, node_parent
+    )
+    token_to_node = compute_token_to_node(cu_node_lens)
+
+    # We need the forward block_mask (with fwd tile sizes) for correctness,
+    # but the backward uses its own tile sizes. Recompute with bwd tile sizes.
+    block_mask_tensor, _ = compute_block_mask(
+        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+        kBlockM=kBlockM, kBlockN=kBlockN,
+    )
+
+    S = cu_node_lens[-1].item()
+    num_q_blocks = (S + kBlockM - 1) // kBlockM
+    num_k_blocks = (S + kBlockN - 1) // kBlockN
+    n_block_m_range = compute_n_block_m_range(block_mask_tensor, num_q_blocks, num_k_blocks)
+
+    N = len(node_parent)
+
+    # Move to GPU
+    device = q.device
+    node_ranges_gpu = node_ranges.to(device)
+    node_num_ranges_gpu = node_num_ranges.to(device)
+    token_to_node_gpu = token_to_node.to(device)
+    block_mask_gpu = block_mask_tensor.to(device)
+    n_block_m_range_gpu = n_block_m_range.to(device)
+
+    # Call C++ backward kernel
+    dq, dk, dv = flash_attn_3_gpu.bwd_tree(
+        dout, q, k, v, out, softmax_lse,
+        node_ranges_gpu,
+        node_num_ranges_gpu,
+        token_to_node_gpu,
+        block_mask_gpu,
+        n_block_m_range_gpu,
+        max_depth,
+        N,
+        None,  # dq
+        None,  # dk
+        None,  # dv
+        softmax_scale,
+        softcap,
+        deterministic,
+    )
+
+    return dq, dk, dv

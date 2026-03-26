@@ -19,6 +19,7 @@
 #include "seqlen.h"
 #include "block.h"
 #include "mask.h"
+#include "tree_mask.h"
 #include "softmax.h"
 #include "utils.h"
 #include "copy_sm90_bulk_reduce.hpp"
@@ -320,6 +321,16 @@ struct CollectiveMainloopBwdSm90 {
         int const* const cu_seqlens_k = nullptr;
         int const* const seqused_q = nullptr;
         int const* const seqused_k = nullptr;
+        // Tree mask fields
+        int const* const node_ranges = nullptr;
+        int const* const node_num_ranges = nullptr;
+        int const* const token_to_node = nullptr;
+        uint8_t const* const block_mask = nullptr;
+        int const* const n_block_m_range = nullptr;
+        int max_depth = 0;
+        int num_k_blocks = 0;
+        int num_m_blocks = 0;
+        bool is_tree = false;
     };
 
     // Device side kernel params
@@ -350,6 +361,16 @@ struct CollectiveMainloopBwdSm90 {
         int const* const cu_seqlens_k = nullptr;
         int const* const seqused_q = nullptr;
         int const* const seqused_k = nullptr;
+        // Tree mask fields
+        int const* const node_ranges = nullptr;
+        int const* const node_num_ranges = nullptr;
+        int const* const token_to_node = nullptr;
+        uint8_t const* const block_mask = nullptr;
+        int const* const n_block_m_range = nullptr;
+        int max_depth = 0;
+        int num_k_blocks = 0;
+        int num_m_blocks = 0;
+        bool is_tree = false;
     };
 
     static Params
@@ -406,7 +427,10 @@ struct CollectiveMainloopBwdSm90 {
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.num_batch, args.dq_semaphore,
-                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k};
+                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
+                args.node_ranges, args.node_num_ranges, args.token_to_node,
+                args.block_mask, args.n_block_m_range,
+                args.max_depth, args.num_k_blocks, args.num_m_blocks, args.is_tree};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -435,11 +459,19 @@ struct CollectiveMainloopBwdSm90 {
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
-        auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
-            seqlen_info, n_block, bidb,
-            params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+        int m_block_min, m_block_max;
+        if (params.is_tree) {
+            m_block_min = params.n_block_m_range[n_block * 2];
+            m_block_max = params.n_block_m_range[n_block * 2 + 1];
+        } else {
+            auto [m_min, m_max] = BlockMN_t::get_m_block_min_max(
+                seqlen_info, n_block, bidb,
+                params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+            m_block_min = m_min;
+            m_block_max = m_max;
+        }
         // It's possible to have m_block_max <= m_block_min. Loading Q, K can cause illegal memory access.
-        if constexpr (Is_causal || Is_local || Varlen) {
+        if (Is_causal || Is_local || Varlen || params.is_tree) {
             if (m_block_max <= m_block_min) {
                 scheduler_prefetch();
                 return;
@@ -603,12 +635,20 @@ struct CollectiveMainloopBwdSm90 {
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
-        auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
-            seqlen_info, n_block, bidb, params.window_size_left,
-            params.window_size_right, 0 /*sink_token_length*/);
+        int m_block_min, m_block_max;
+        if (params.is_tree) {
+            m_block_min = params.n_block_m_range[n_block * 2];
+            m_block_max = params.n_block_m_range[n_block * 2 + 1];
+        } else {
+            auto [m_min, m_max] = BlockMN_t::get_m_block_min_max(
+                seqlen_info, n_block, bidb, params.window_size_left,
+                params.window_size_right, 0 /*sink_token_length*/);
+            m_block_min = m_min;
+            m_block_max = m_max;
+        }
         // It's possible to have m_block_max <= m_block_min. Exit early
         // Though if local and deterministic, still need to increment dq semaphore
-        if constexpr ((Is_causal || Is_local || Varlen) && !(Is_local && Deterministic)) {
+        if ((Is_causal || Is_local || Varlen || params.is_tree) && !(Is_local && Deterministic)) {
             if (m_block_max <= m_block_min) { return; }
         }
 
@@ -701,11 +741,19 @@ struct CollectiveMainloopBwdSm90 {
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
-        auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
-            seqlen_info, n_block, bidb, params.window_size_left,
-            params.window_size_right, 0 /*sink_token_length*/);
+        int m_block_min, m_block_max;
+        if (params.is_tree) {
+            m_block_min = params.n_block_m_range[n_block * 2];
+            m_block_max = params.n_block_m_range[n_block * 2 + 1];
+        } else {
+            auto [m_min, m_max] = BlockMN_t::get_m_block_min_max(
+                seqlen_info, n_block, bidb, params.window_size_left,
+                params.window_size_right, 0 /*sink_token_length*/);
+            m_block_min = m_min;
+            m_block_max = m_max;
+        }
         // It's possible to have m_block_max <= m_block_min. Exit early
-        if constexpr (Is_causal || Is_local || Varlen) {
+        if (Is_causal || Is_local || Varlen || params.is_tree) {
             if (m_block_max <= m_block_min) { return false; }
         }
 
@@ -812,6 +860,13 @@ struct CollectiveMainloopBwdSm90 {
             thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
         );
+
+        // Tree mask (only used when params.is_tree)
+        [[maybe_unused]] flash::TreeMask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB> tree_mask(
+            thread_idx, seqlen_q,
+            params.node_ranges, params.node_num_ranges,
+            params.token_to_node, params.block_mask,
+            params.max_depth, params.num_k_blocks);
 
         int m_block = m_block_min;
 
@@ -1000,35 +1055,59 @@ struct CollectiveMainloopBwdSm90 {
             if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
         };
 
-        // We have separate iterations with causal masking. Not necessary for hdim 128 but for hdim 64
-        // this helps quite a bit to not have to do causal masking for most of the iterations.
-        if constexpr ((Is_causal || Is_local) && SeparateMaskingIterations) {
-            auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
-            static constexpr int kBlockM = get<0>(TileShape_MNK{});
-            int const m_block_masking_max = ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) / kBlockM + 1;
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
-                bwd_step(m_block, mask_fn);
-            }
-        }
-
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
-        int const m_block_max_before_local_mask = !Is_local || !SeparateMaskingIterations
-            ? m_block_max
-            : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
-        auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); };
-        CUTLASS_PRAGMA_NO_UNROLL
-        for (; m_block < m_block_max_before_local_mask; ++m_block) {
-            bwd_step(m_block, mask_fn);
-        }
+        if (params.is_tree) {
+            // Tree mask: 3-way dispatch based on block_mask value
+            auto tree_mask_fn = [&](auto& tSrS, int m_block) {
+                tree_mask.apply(tSrS, m_block, n_block);
+            };
+            auto tree_no_mask_fn = [](auto& tSrS, int m_block) { };
+            auto tree_full_mask_fn = [](auto& tSrS, int m_block) {
+                #pragma unroll
+                for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+            };
 
-        if constexpr (Is_local && SeparateMaskingIterations) {
-            auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, false /*Causal_mask*/, Is_local>(tSrS, m_block, n_block); };
             CUTLASS_PRAGMA_NO_UNROLL
             for (; m_block < m_block_max; ++m_block) {
+                uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
+                if (bm == 0) {
+                    bwd_step(m_block, tree_full_mask_fn);
+                } else if (bm == 2) {
+                    bwd_step(m_block, tree_no_mask_fn);
+                } else {
+                    bwd_step(m_block, tree_mask_fn);
+                }
+            }
+        } else {
+            // We have separate iterations with causal masking. Not necessary for hdim 128 but for hdim 64
+            // this helps quite a bit to not have to do causal masking for most of the iterations.
+            if constexpr ((Is_causal || Is_local) && SeparateMaskingIterations) {
+                auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
+                int const m_block_masking_max = ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) / kBlockM + 1;
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
+                    bwd_step(m_block, mask_fn);
+                }
+            }
+
+            int const m_block_max_before_local_mask = !Is_local || !SeparateMaskingIterations
+                ? m_block_max
+                : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
+
+            auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); };
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (; m_block < m_block_max_before_local_mask; ++m_block) {
                 bwd_step(m_block, mask_fn);
+            }
+
+            if constexpr (Is_local && SeparateMaskingIterations) {
+                auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, false /*Causal_mask*/, Is_local>(tSrS, m_block, n_block); };
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < m_block_max; ++m_block) {
+                    bwd_step(m_block, mask_fn);
+                }
             }
         }
 

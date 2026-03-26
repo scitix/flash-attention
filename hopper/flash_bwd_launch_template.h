@@ -131,7 +131,11 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         params.b,
         params.dq_semaphore,
         params.cu_seqlens_q, params.cu_seqlens_k,
-        params.seqused_q, params.seqused_k
+        params.seqused_q, params.seqused_k,
+        // Tree mask fields
+        params.node_ranges, params.node_num_ranges, params.token_to_node,
+        params.block_mask, params.n_block_m_range,
+        params.max_depth, params.num_k_blocks, params.num_m_blocks, params.is_tree
     };
     // The case work with GQA is ugly but idk how to fix it.
     typename CollectiveEpilogue::Arguments epilogue_args {

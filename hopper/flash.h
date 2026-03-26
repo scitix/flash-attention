@@ -179,9 +179,12 @@ struct Flash_fwd_params : public Qkv_params {
     uint8_t * __restrict__ block_mask;
     // Per Q-block K-block range [min, max), shape: [num_q_blocks, 2]
     int * __restrict__ q_block_n_range;
+    // Per K-block Q-block range [min, max), shape: [num_k_blocks, 2] (for backward)
+    int * __restrict__ n_block_m_range;
     int max_depth;
     int num_nodes;
     int num_k_blocks;
+    int num_m_blocks;
     bool is_tree;
 };
 
