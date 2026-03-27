@@ -60,4 +60,5 @@ Forward 使用 3-branch dispatch（bm==0 / bm==2 / bm==1or3），backward 同理
 - **Causal-only 快速路径（bm==3）**：省去全局内存访问（node_ranges）和多区间遍历（is_visible）
 - **`is_visible()` 排序早退**：利用区间按 start 排序，`k_pos < range.start` 时立即返回
 - **PackGQA 支持**：GQA 时启用 PackGQA，Python 侧扩展 `block_mask`/`q_block_n_range` 到 packed 空间，kernel 侧 `to_seq_pos()` 将 packed row 转回 sequence position
-- **失败尝试**：`#pragma unroll 4`（减少指令展开）导致回退；3→2 branch dispatch（check_inf 开销）导致回退
+- **Backward 4→3 branch dispatch**：将 bm==1（full tree mask）和 bm==3（causal-only）合并到一个 lambda，减少 `bwd_step` 模板实例化数（3→2），降低 icache 压力。长序列（131k-262k）有 1-2% 收益
+- **失败尝试**：`#pragma unroll 4`（减少指令展开）导致回退；Forward 3→2 branch dispatch（check_inf 开销）导致回退；Backward Q/dO TMA skip（producer 分支开销 > TMA 带宽节省）导致回退

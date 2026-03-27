@@ -1073,14 +1073,17 @@ struct CollectiveMainloopBwdSm90 {
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
 
         if (params.is_tree) {
-            // Tree mask: 4-way dispatch based on block_mask value
-            auto tree_mask_fn = [&](auto& tSrS, int m_block) {
-                tree_mask.apply(tSrS, m_block, n_block);
+            // Tree mask: 3-way dispatch based on block_mask value
+            // Merge bm==1 (full tree mask) and bm==3 (causal-only) into one lambda
+            // to reduce bwd_step instantiations (2 instead of 3), lowering icache pressure.
+            auto tree_any_mask_fn = [&](auto& tSrS, int m_block) {
+                if (tree_mask.get_block_mask_value(m_block, n_block) == 3) {
+                    tree_mask.apply_causal_only(tSrS, m_block, n_block);
+                } else {
+                    tree_mask.apply(tSrS, m_block, n_block);
+                }
             };
             auto tree_no_mask_fn = [](auto& tSrS, int m_block) { };
-            auto tree_causal_mask_fn = [&](auto& tSrS, int m_block) {
-                tree_mask.apply_causal_only(tSrS, m_block, n_block);
-            };
 
             CUTLASS_PRAGMA_NO_UNROLL
             for (; m_block < m_block_max; ++m_block) {
@@ -1101,10 +1104,8 @@ struct CollectiveMainloopBwdSm90 {
                     if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
                 } else if (bm == 2) {
                     bwd_step(m_block, tree_no_mask_fn);
-                } else if (bm == 3) {
-                    bwd_step(m_block, tree_causal_mask_fn);
-                } else {
-                    bwd_step(m_block, tree_mask_fn);
+                } else {  // bm == 1 or 3: tree_any_mask_fn handles both
+                    bwd_step(m_block, tree_any_mask_fn);
                 }
             }
         } else {
