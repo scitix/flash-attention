@@ -339,9 +339,9 @@ if (bm == 0) {
 ### 剩余优化方向
 
 1. ~~**Causal kernel 路径集成**~~：已在任务六中实施（forward）
-2. **V TMA skip + zero-fill**：bm==0 时跳过 V TMA 加载并写零到 smem，进一步减少内存流量
+2. ~~**V TMA skip (forward)**~~：已在 commit 4e1c27e 中实施。Backward 不适用（V 每个 n_block 只加载一次，`n_block_m_range` 已排除全零情况）
 3. ~~**Backward 优化**~~：已在任务七中实施
-4. **PackGQA 支持**：当前强制关闭，启用可提升 GQA 场景性能
+4. ~~**PackGQA 支持**~~：已实施。Python 侧扩展 block_mask/q_block_n_range 到 packed 空间，kernel 侧 `to_seq_pos()` 转换
 
 ---
 

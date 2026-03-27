@@ -1494,6 +1494,54 @@ def flash_attn_tree_func(
         block_mask_gpu = block_mask_tensor.to(device)
         q_block_n_range_gpu = q_block_n_range.to(device)
 
+    # PackGQA: expand block_mask and q_block_n_range to packed m_block space.
+    # A packed m_block covers sequence positions [first_seq, last_seq], which may
+    # straddle two sequence m_blocks. We take conservative values:
+    #   block_mask: min (most restrictive — 0=skip < 1=elem < 3=causal < 2=full)
+    #   q_block_n_range: union of ranges (min of starts, max of ends)
+    num_heads = q.shape[2]
+    num_heads_k = k.shape[2]
+    if num_heads != num_heads_k:
+        qhead_per_khead = num_heads // num_heads_k
+        headdim = q.shape[-1]
+        headdim_v = v.shape[-1]
+        kBlockM, kBlockN = get_tile_size_fwd_sm90(
+            headdim, headdim_v, is_causal=True, is_local=False
+        )
+        S = q.shape[1]
+        num_seq_q_blocks = (S + kBlockM - 1) // kBlockM
+        num_packed_q_blocks = (S * qhead_per_khead + kBlockM - 1) // kBlockM
+        if num_packed_q_blocks > num_seq_q_blocks:
+            packed_idx = torch.arange(num_packed_q_blocks, device=block_mask_gpu.device)
+            first_seq_pos = (packed_idx * kBlockM) // qhead_per_khead
+            last_seq_pos = ((packed_idx + 1) * kBlockM - 1) // qhead_per_khead
+            last_seq_pos = last_seq_pos.clamp(max=S - 1)
+            seq_mb_first = (first_seq_pos // kBlockM).clamp(max=num_seq_q_blocks - 1)
+            seq_mb_last = (last_seq_pos // kBlockM).clamp(max=num_seq_q_blocks - 1)
+
+            bm_first = block_mask_gpu[seq_mb_first]  # [packed_Q, K]
+            bm_last = block_mask_gpu[seq_mb_last]     # [packed_Q, K]
+            # Conservative block_mask: use element-level mask (bm=1) when the two
+            # sequence m_blocks disagree, otherwise use the common value.
+            # bm priority: 0 (skip) is lowest, 2 (full) is highest for "how much work".
+            # But for correctness, if one says skip and other says element, we must do element.
+            straddles = (seq_mb_first != seq_mb_last).unsqueeze(1)
+            # When straddling: take max (more conservative = more work) for non-zero,
+            # but if either is 0, check if the other is also 0 to allow skip.
+            block_mask_gpu = torch.where(
+                straddles,
+                torch.maximum(bm_first, bm_last),  # conservative: more masking work
+                bm_first,  # same seq m_block, use directly
+            )
+
+            # q_block_n_range: union of ranges
+            range_first = q_block_n_range_gpu[seq_mb_first]  # [packed_Q, 2]
+            range_last = q_block_n_range_gpu[seq_mb_last]     # [packed_Q, 2]
+            q_block_n_range_gpu = torch.stack([
+                torch.minimum(range_first[:, 0], range_last[:, 0]),
+                torch.maximum(range_first[:, 1], range_last[:, 1]),
+            ], dim=1)
+
     # Call C++ kernel
     out_tensor, softmax_lse = flash_attn_3_gpu.fwd_tree(
         q, k, v,

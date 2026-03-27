@@ -1122,7 +1122,8 @@ struct CollectiveMainloopFwdSm90 {
             thread_idx, seqlen_k,
             params.node_ranges, params.node_num_ranges,
             params.token_to_node, params.block_mask,
-            params.max_depth, params.num_k_blocks
+            params.max_depth, params.num_k_blocks,
+            params.qhead_per_khead_divmod
         );
 
         float softcap_val = params.softcap_val;

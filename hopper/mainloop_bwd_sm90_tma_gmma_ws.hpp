@@ -879,7 +879,8 @@ struct CollectiveMainloopBwdSm90 {
             thread_idx, seqlen_q,
             params.node_ranges, params.node_num_ranges,
             params.token_to_node, params.block_mask,
-            params.max_depth, params.num_k_blocks);
+            params.max_depth, params.num_k_blocks,
+            cutlass::FastDivmod(1) /*qhead_per_khead_divmod: backward doesn't use PackGQA*/);
 
         int m_block = m_block_min;
 

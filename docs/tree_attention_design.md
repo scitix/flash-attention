@@ -16,7 +16,7 @@
 | Host 预计算位置 | Python CPU 侧 | 数据量小（~200KB），CPU 预计算后上传 GPU |
 | API 文件 | `flash_api_stable.cpp` | torch 2.9.1+ 使用 stable ABI |
 | Tile size | `get_tile_size_fwd/bwd_sm90()` 动态计算 | 必须与 kernel 的 tile_size.h 一致 |
-| PackGQA | 强制关闭 | PackGQA 扩大 m_block 空间导致越界 |
+| PackGQA | GQA 时启用 | Python 侧扩展 block_mask/q_block_n_range 到 packed 空间，kernel 侧 `to_seq_pos()` 转换 |
 | Tile scheduler | 强制 SingleTileScheduler | persistent scheduler 跨 tile barrier 状态不一致 |
 | Cluster mode | 强制 ClusterM=1 | 两 CTA block_mask 不同导致 cross-CTA barrier 死锁 |
 | Forward `is_causal` | true | tree mask 路径与 causal 路径运行时互斥，可安全借用 causal tile size（kBlockN=128 优于 176） |
@@ -48,7 +48,7 @@ Forward 使用 3-branch dispatch（bm==0 / bm==2 / bm==1or3），backward 同理
 | # | 问题 | 修复 |
 |---|------|------|
 | 1 | kBlockN Python/kernel 不匹配 | 新增 `get_tile_size_fwd_sm90()` 动态计算 |
-| 2 | PackGQA 导致越界 | tree attention 强制 `pack_gqa = false` |
+| 2 | PackGQA 导致越界 | 已修复：Python 侧扩展元数据到 packed 空间 + kernel 侧 `to_seq_pos()` 转换 |
 | 3 | S>=512 kernel 挂起（ClusterM=2 barrier 死锁） | 强制 ClusterM=1 + SingleTileScheduler |
 | 4 | wide_fanout 精度异常（fully-visible 判定错误） | 改为所有节点可见集的交集 |
 | 5 | `is_local` 误触发（bwd） | `window_size = -1` |
@@ -59,4 +59,5 @@ Forward 使用 3-branch dispatch（bm==0 / bm==2 / bm==1or3），backward 同理
 - **V TMA skip（bm==0）**：跳过 V 的 TMA 加载（`complete_transaction` 满足 barrier），结合 PV GEMM skip 保证正确性
 - **Causal-only 快速路径（bm==3）**：省去全局内存访问（node_ranges）和多区间遍历（is_visible）
 - **`is_visible()` 排序早退**：利用区间按 start 排序，`k_pos < range.start` 时立即返回
+- **PackGQA 支持**：GQA 时启用 PackGQA，Python 侧扩展 `block_mask`/`q_block_n_range` 到 packed 空间，kernel 侧 `to_seq_pos()` 将 packed row 转回 sequence position
 - **失败尝试**：`#pragma unroll 4`（减少指令展开）导致回退；3→2 branch dispatch（check_inf 开销）导致回退

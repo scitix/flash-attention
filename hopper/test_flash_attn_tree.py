@@ -353,6 +353,41 @@ def test_flash_attn_tree_mqa(dtype):
     assert max_diff <= atol
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("seqlen", [200, 300, 500])
+def test_flash_attn_tree_packgqa(seqlen, dtype):
+    """Test tree attention with GQA and misaligned seqlen to trigger PackGQA."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 16
+    nheads_kv = 2  # GQA ratio 8:1
+    d = 128
+
+    cu_node_lens, node_parent = make_binary_tree(seqlen)
+    actual_S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, actual_S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_fa, lse_fa = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)
+    out_ref, lse_ref = attention_ref_with_mask(q, k, v, mask, softmax_scale)
+    out_ref = out_ref.to(dtype)
+
+    max_diff = (out_fa - out_ref).abs().max().item()
+    fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
+    atol = max(fwd_atol, 1e-3)
+    print(f"\n[PackGQA S={actual_S}, H={nheads}, H_kv={nheads_kv}, {dtype}] max diff: {max_diff:.6f}")
+    assert max_diff <= atol, f"max_diff {max_diff} > atol {atol}"
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_tree_hdim64(dtype):
     """Test with head_dim=64."""

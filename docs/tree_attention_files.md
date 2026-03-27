@@ -4,7 +4,7 @@
 
 | 文件 | 说明 |
 |------|------|
-| `hopper/tree_mask.h` | TreeMask 结构体，element-level masking + SwapAB（backward） |
+| `hopper/tree_mask.h` | TreeMask 结构体，element-level masking + SwapAB（backward）+ PackGQA 支持 |
 | `hopper/flash.h` | Flash_fwd_params 新增 fwd/bwd tree mask 字段 |
 | `hopper/block.h` | get_n_block_min_max 支持 q_block_n_range |
 | `hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp` | forward tree mask 集成 |

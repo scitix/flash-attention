@@ -35,9 +35,10 @@ struct TreeMask {
     int const * __restrict__ node_ranges_ptr;      // [N, max_depth, 2]
     int const * __restrict__ node_num_ranges_ptr;   // [N]
     int const * __restrict__ token_to_node_ptr;     // [S]
-    uint8_t const * __restrict__ block_mask_ptr;    // [num_q_blocks, num_k_blocks]
+    uint8_t const * __restrict__ block_mask_ptr;    // [num_q_blocks, num_k_blocks] (packed space if PackGQA)
     int const max_depth;
     int const num_k_blocks;
+    cutlass::FastDivmod const qhead_per_khead_divmod;
 
     // Register-cached ranges for the current node
     NodeRanges cached_ranges;
@@ -47,7 +48,8 @@ struct TreeMask {
     TreeMask(int thread_idx, int seqlen,
              int const* node_ranges, int const* node_num_ranges,
              int const* token_to_node, uint8_t const* block_mask,
-             int max_depth, int num_k_blocks)
+             int max_depth, int num_k_blocks,
+             cutlass::FastDivmod const& qhead_per_khead_divmod)
         : thread_idx(thread_idx)
         , seqlen(seqlen)
         , node_ranges_ptr(node_ranges)
@@ -56,8 +58,18 @@ struct TreeMask {
         , block_mask_ptr(block_mask)
         , max_depth(max_depth)
         , num_k_blocks(num_k_blocks)
+        , qhead_per_khead_divmod(qhead_per_khead_divmod)
         , cached_node_id(-1)
     {}
+
+    // Convert a packed row index to sequence position.
+    // With PackGQA, packed index = qhead_idx * seqlen + seq_pos, so
+    // seq_pos = packed_idx / qhead_per_khead (integer division).
+    CUTLASS_DEVICE
+    int to_seq_pos(int packed_idx) const {
+        if constexpr (!PackGQA) { return packed_idx; }
+        else { return qhead_per_khead_divmod.divide(packed_idx); }
+    }
 
     // Load visible intervals for the given node into register cache.
     CUTLASS_DEVICE
@@ -130,7 +142,8 @@ struct TreeMask {
 
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
-            int const row_global = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            int const row_packed = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            int const row_global = to_seq_pos(row_packed);
             if (row_global >= seqlen) {
                 #pragma unroll
                 for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
@@ -182,8 +195,8 @@ struct TreeMask {
 
         // Same-node fast path: if all Q tokens in this block belong to the
         // same node, pre-load ranges once and skip per-row token_to_node lookup.
-        int const first_row = m_block * kBlockM;
-        int const last_row = min(first_row + kBlockM - 1, seqlen - 1);
+        int const first_row = to_seq_pos(m_block * kBlockM);
+        int const last_row = min(to_seq_pos((m_block + 1) * kBlockM - 1), seqlen - 1);
         bool same_node_block = false;
         if (first_row < seqlen) {
             int const first_node = token_to_node_ptr[first_row];
@@ -197,7 +210,8 @@ struct TreeMask {
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
             // Row always maps to Q position (m_block)
-            int const row_global = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            int const row_packed = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            int const row_global = to_seq_pos(row_packed);
 
             // Out-of-bounds row: mask entire row
             if (row_global >= seqlen) {

@@ -1868,13 +1868,14 @@ mha_fwd_tree(Tensor q,            // (1, S, H, D)
     params.attention_chunk = 0;
 
     params.num_splits = 1;
-    // Disable PackGQA for tree attention: with PackGQA, m_block indexes packed
-    // (seqlen * heads_per_kv_group) space, causing out-of-bounds access in
-    // block_mask, q_block_n_range, and token_to_node which are indexed by
-    // sequence-only m_block.
-    params.pack_gqa = false;
     params.arch = dprops->major * 10 + dprops->minor;
     params.num_sm = dprops->multiProcessorCount;
+    // PackGQA for tree attention: always enable when GQA (num_heads != num_heads_k).
+    // block_mask and q_block_n_range are expanded to packed (seqlen * qhead_per_khead)
+    // space on the Python side. Element-level masking converts packed rows back to
+    // sequence positions via qhead_per_khead_divmod for token_to_node lookup.
+    // Must match Python-side decision to expand metadata.
+    params.pack_gqa = num_heads != num_heads_k;
 
     params.p_dropout = 1.0f;
     params.p_dropout_in_uint8_t = 255;
