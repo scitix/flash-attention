@@ -800,9 +800,20 @@ struct CollectiveMainloopFwdSm90 {
         auto load_V = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
-            // Note: we do NOT skip V TMA for tree bm==0 blocks. Even though PV GEMM
-            // is skipped when prev_p_is_zero, the pipeline barrier complete_transaction
-            // causes subtle synchronization issues with IntraWGOverlap.
+            // Tree mask: skip V TMA load for invisible blocks (bm==0).
+            // V[n] is only read in PV GEMM paired with P[n]. When bm[n]==0, P[n]=0 and
+            // PV GEMM is skipped via prev_p_is_zero. Stale smem is never read.
+            if (tree_skip_block(n_block)) {
+                // Must call get_indices_for_V_TMA() to advance paged_kv_manager's prev state
+                // even though we skip the actual TMA load. Without this, IntraWGOverlap
+                // (KV_Same_Iter=false) would return stale indices for the next V load.
+                if constexpr (!PagedKVNonTMA) {
+                    paged_kv_manager.get_indices_for_V_TMA();
+                }
+                cutlass::arch::ClusterTransactionBarrier::complete_transaction(
+                    pipeline_v_load.producer_get_barrier(smem_pipe_write), 0 /*dst_cta_id*/, TmaTransactionBytesV);
+                return;
+            }
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -1460,14 +1471,6 @@ struct CollectiveMainloopFwdSm90 {
                          cute::bool_constant<true>{} /*check_inf*/);
                 --n_block;
                 // Consumer-side compute skip for non-IntraWGOverlap path:
-                auto tree_any_mask_fn = [&](auto& tSrS, int n_block) {
-                    if (tree_mask.get_block_mask_value(m_block, n_block) == 3) {
-                        tree_mask.apply_causal_only(tSrS, m_block, n_block);
-                    } else {
-                        tree_mask.apply(tSrS, m_block, n_block);
-                    }
-                };
-                auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
                 auto fwd_step_tree_skip_nonoverlap = [&](int const n_block) {
                     auto smem_pipe_read_prev = smem_pipe_read;
                     ++smem_pipe_read;
@@ -1494,6 +1497,14 @@ struct CollectiveMainloopFwdSm90 {
                     warpgroup_wait<0>();
                     pipeline_v.consumer_release(smem_pipe_read);
                 };
+                auto tree_any_mask_fn = [&](auto& tSrS, int n_block) {
+                    if (tree_mask.get_block_mask_value(m_block, n_block) == 3) {
+                        tree_mask.apply_causal_only(tSrS, m_block, n_block);
+                    } else {
+                        tree_mask.apply(tSrS, m_block, n_block);
+                    }
+                };
+                auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
                     uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);

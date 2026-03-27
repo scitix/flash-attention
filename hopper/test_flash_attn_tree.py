@@ -251,6 +251,22 @@ def test_flash_attn_tree_output(seqlen, topology, dtype):
     # Use atol derived from FP rounding (same pattern as FA3's existing tests).
     fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
     atol = max(fwd_atol, 1e-3)
+    if max_diff > atol:
+        # Diagnostic: find which positions have large errors
+        diff = (out_fa - out_ref).abs()  # [B, S, H, D]
+        per_pos = diff.amax(dim=(0, 2, 3))  # [S] max over batch, head, dim
+        bad_positions = (per_pos > atol).nonzero(as_tuple=True)[0]
+        print(f"  Bad positions (>{atol:.4f}): {bad_positions.tolist()}")
+        if len(bad_positions) > 0:
+            # Show per-head max diff for worst position
+            worst_pos = bad_positions[0].item()
+            per_head = diff[0, worst_pos, :, :].amax(dim=-1)  # [H]
+            print(f"  Worst pos {worst_pos}: per-head max diff = {per_head.tolist()}")
+            # Show which node this position belongs to
+            for i in range(len(cu_node_lens) - 1):
+                if cu_node_lens[i] <= worst_pos < cu_node_lens[i+1]:
+                    print(f"  Position {worst_pos} belongs to node {i} (range [{cu_node_lens[i]}, {cu_node_lens[i+1]}))")
+                    break
     assert max_diff <= atol, f"Output max diff too large: {max_diff:.6f} > atol {atol:.6f}"
 
     # --- Compare LSE ---

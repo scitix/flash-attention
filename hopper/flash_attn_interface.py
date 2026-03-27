@@ -1253,128 +1253,104 @@ def compute_block_mask(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute block-level mask and per-Q-block K-block ranges.
 
+    Vectorized implementation: O(N * max_depth * num_k_blocks) tensor ops
+    instead of O(num_q_blocks * num_k_blocks) Python loops.
+
     Returns:
         block_mask: [num_q_blocks, num_k_blocks], uint8
-            0=skip, 1=element mask, 2=fully visible
+            0=skip, 1=element mask, 2=fully visible, 3=causal-only
         q_block_n_range: [num_q_blocks, 2], int32
             [min, max) K-block range per Q-block
     """
     S = cu_node_lens[-1].item()
+    N = len(node_num_ranges)
     num_q_blocks = (S + kBlockM - 1) // kBlockM
     num_k_blocks = (S + kBlockN - 1) // kBlockN
 
-    t2n = token_to_node.cpu().tolist()
-    nr = node_ranges.cpu()
-    nnr = node_num_ranges.cpu().tolist()
+    nr = node_ranges.cpu()       # [N, max_depth, 2]
+    nnr = node_num_ranges.cpu()  # [N]
+    t2n = token_to_node.cpu()    # [S]
+    max_depth = nr.shape[1]
 
-    # Precompute per-node visible intervals as Python lists for fast access.
-    N = len(nnr)
-    node_intervals = []  # node_intervals[nid] = [(start, end), ...]
-    for nid in range(N):
-        intervals = []
-        for r in range(nnr[nid]):
-            intervals.append((nr[nid, r, 0].item(), nr[nid, r, 1].item()))
-        node_intervals.append(intervals)
+    # --- Step 1: Vectorized node_vis_count[N, num_k_blocks] ---
+    # For each (node, range, k_block), compute overlap length.
+    range_starts = nr[:, :, 0].unsqueeze(2)   # [N, max_depth, 1]
+    range_ends = nr[:, :, 1].unsqueeze(2)     # [N, max_depth, 1]
 
-    # Precompute per-node, per-K-block visibility count using prefix sums.
-    # vis_count[nid, kb] = number of positions in K-block kb visible to node nid.
-    # Use a prefix sum array: for each node, build cumulative coverage, then diff at block boundaries.
-    # This avoids repeated _count_visible_in_range calls in the inner loop.
-    k_block_starts = [kb * kBlockN for kb in range(num_k_blocks)]
-    k_block_ends = [min(kb * kBlockN + kBlockN, S) for kb in range(num_k_blocks)]
-    k_block_sizes = [k_block_ends[kb] - k_block_starts[kb] for kb in range(num_k_blocks)]
+    kb_starts = (torch.arange(num_k_blocks) * kBlockN).unsqueeze(0).unsqueeze(0)  # [1, 1, K]
+    kb_ends = torch.minimum(kb_starts + kBlockN, torch.tensor(S))                 # [1, 1, K]
 
-    # node_vis[nid][kb] = count of visible positions in K-block kb for node nid
-    node_vis = []
-    for nid in range(N):
-        vis = [0] * num_k_blocks
-        for s, e in node_intervals[nid]:
-            for kb in range(num_k_blocks):
-                os_ = max(k_block_starts[kb], s)
-                oe = min(k_block_ends[kb], e)
-                if os_ < oe:
-                    vis[kb] += oe - os_
-        node_vis.append(vis)
+    overlap_lo = torch.maximum(range_starts, kb_starts)   # [N, max_depth, K]
+    overlap_hi = torch.minimum(range_ends, kb_ends)        # [N, max_depth, K]
+    overlap = (overlap_hi - overlap_lo).clamp(min=0)       # [N, max_depth, K]
+
+    # Mask out invalid ranges (index >= node_num_ranges)
+    range_valid = torch.arange(max_depth).unsqueeze(0) < nnr.unsqueeze(1)  # [N, max_depth]
+    overlap = overlap * range_valid.unsqueeze(2)  # [N, max_depth, K]
+
+    node_vis_count = overlap.sum(dim=1)  # [N, K]
+
+    # --- Step 2: Per-node boolean masks ---
+    kb_sizes = kb_ends.squeeze(0).squeeze(0) - kb_starts.squeeze(0).squeeze(0)  # [K]
+    node_sees_full = (node_vis_count == kb_sizes.unsqueeze(0))  # [N, K]
+    node_sees_any = (node_vis_count > 0)                        # [N, K]
+
+    # --- Step 3: Per-Q-block node aggregation ---
+    # Determine first and last node in each Q-block
+    qb_first_pos = torch.arange(num_q_blocks) * kBlockM                                # [Q]
+    qb_last_pos = torch.minimum(qb_first_pos + kBlockM - 1, torch.tensor(S - 1))       # [Q]
+    qb_first_nid = t2n[qb_first_pos]  # [Q]
+    qb_last_nid = t2n[qb_last_pos]    # [Q]
+
+    # Start with first node's values
+    any_vis = node_sees_any[qb_first_nid].clone()    # [Q, K]
+    all_full = node_sees_full[qb_first_nid].clone()  # [Q, K]
+
+    # Handle boundary Q-blocks (spanning multiple nodes)
+    # Only iterate over Q-blocks at node boundaries — at most N such blocks
+    boundary_mask = qb_first_nid != qb_last_nid
+    boundary_qbs = boundary_mask.nonzero(as_tuple=True)[0]
+    for qb_idx in boundary_qbs.tolist():
+        first_nid = qb_first_nid[qb_idx].item()
+        last_nid = qb_last_nid[qb_idx].item()
+        # Aggregate all nodes from first_nid+1 to last_nid
+        for nid in range(first_nid + 1, last_nid + 1):
+            any_vis[qb_idx] |= node_sees_any[nid]
+            all_full[qb_idx] &= node_sees_full[nid]
+
+    # --- Step 4: Classify block_mask ---
+    qb_starts = qb_first_pos                                                    # [Q]
+    qb_ends = torch.minimum(qb_first_pos + kBlockM, torch.tensor(S))            # [Q]
+    kb_starts_1d = torch.arange(num_k_blocks) * kBlockN                         # [K]
+    kb_ends_1d = torch.minimum(kb_starts_1d + kBlockN, torch.tensor(S))         # [K]
+
+    # Causal: K-block starts at or after Q-block end → invisible
+    causal_invis = kb_starts_1d.unsqueeze(0) >= qb_ends.unsqueeze(1)            # [Q, K]
+    # Causal clear: K-block ends before or at first Q position → no causal boundary
+    causal_clear = kb_ends_1d.unsqueeze(0) <= (qb_starts + 1).unsqueeze(1)      # [Q, K]
+
+    visible = any_vis & ~causal_invis  # [Q, K]
 
     block_mask = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.uint8)
+    # bm=2: fully visible, no causal boundary
+    block_mask[visible & all_full & causal_clear] = 2
+    # bm=3: fully visible to all nodes, but has causal boundary
+    block_mask[visible & all_full & ~causal_clear] = 3
+    # bm=1: partially visible (element-level mask needed)
+    block_mask[visible & ~all_full] = 1
+
+    # --- Step 5: Compute q_block_n_range (vectorized) ---
+    nonzero = block_mask > 0  # [Q, K]
+    has_any = nonzero.any(dim=1)  # [Q]
+    # For rows with no visible blocks, argmax returns 0 — mask with has_any
+    k_indices = torch.arange(num_k_blocks).unsqueeze(0)  # [1, K]
+    # Replace invisible positions with large/small sentinel for min/max
+    big = num_k_blocks
+    first_k = torch.where(nonzero, k_indices, big).min(dim=1).values   # [Q]
+    last_k = torch.where(nonzero, k_indices, -1).max(dim=1).values     # [Q]
     q_block_n_range = torch.zeros(num_q_blocks, 2, dtype=torch.int32)
-
-    for qb in range(num_q_blocks):
-        q_start = qb * kBlockM
-        q_end = min(q_start + kBlockM, S)
-
-        # Unique nodes in this Q-block
-        nodes_in_qblock = sorted(set(t2n[q_start:q_end]))
-
-        # Union visibility per K-block: max of individual node visibility counts.
-        # But actually we need: a position is visible if ANY node can see it.
-        # The union count != max(individual counts) in general.
-        # Instead, compute union and intersection via precomputed node_vis.
-
-        # For union: merge all intervals from all nodes, then count per block.
-        all_ranges = []
-        for nid in nodes_in_qblock:
-            all_ranges.extend(node_intervals[nid])
-        all_ranges.sort()
-        if all_ranges:
-            merged = [list(all_ranges[0])]
-            for s, e in all_ranges[1:]:
-                if s <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], e)
-                else:
-                    merged.append([s, e])
-        else:
-            merged = []
-
-        # Compute union visibility count per K-block from merged intervals
-        union_vis = [0] * num_k_blocks
-        for s, e in merged:
-            for kb in range(num_k_blocks):
-                os_ = max(k_block_starts[kb], s)
-                oe = min(k_block_ends[kb], e)
-                if os_ < oe:
-                    union_vis[kb] += oe - os_
-
-        # Intersection: min of node visibility counts per K-block.
-        # A K-block is fully visible to ALL nodes iff every node sees ALL positions in it.
-        inter_full = [True] * num_k_blocks
-        for nid in nodes_in_qblock:
-            for kb in range(num_k_blocks):
-                if node_vis[nid][kb] < k_block_sizes[kb]:
-                    inter_full[kb] = False
-
-        n_min, n_max = num_k_blocks, 0
-        for kb in range(num_k_blocks):
-            # Causality: K-block starts after Q-block ends -> invisible
-            if k_block_starts[kb] >= q_end:
-                continue
-
-            visible_count = union_vis[kb]
-
-            if visible_count == 0:
-                block_mask[qb, kb] = 0
-            elif visible_count == k_block_sizes[kb]:
-                # All K tokens visible to the union of Q nodes.
-                if inter_full[kb] and k_block_ends[kb] <= q_start + 1:
-                    # Fully visible AND causality satisfied for all Q rows.
-                    block_mask[qb, kb] = 2
-                elif inter_full[kb]:
-                    # All K tokens visible to ALL nodes, but causality boundary.
-                    # Only need simple col > row check, no tree is_visible().
-                    block_mask[qb, kb] = 3  # causal-only mask
-                else:
-                    block_mask[qb, kb] = 1  # full tree mask
-            else:
-                block_mask[qb, kb] = 1
-
-            if block_mask[qb, kb] > 0:
-                n_min = min(n_min, kb)
-                n_max = max(n_max, kb + 1)
-
-        if n_min >= n_max:
-            n_min, n_max = 0, 0
-        q_block_n_range[qb, 0] = n_min
-        q_block_n_range[qb, 1] = n_max
+    q_block_n_range[has_any, 0] = first_k[has_any].to(torch.int32)
+    q_block_n_range[has_any, 1] = (last_k[has_any] + 1).to(torch.int32)
 
     return block_mask, q_block_n_range
 

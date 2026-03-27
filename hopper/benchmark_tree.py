@@ -144,23 +144,38 @@ def make_parameterized_tree(S_tree, prefix_frac, num_branches, depth):
     return cu_node_lens, node_parent
 
 
-def compute_grid_params(compression, S_varlen):
-    """Given compression ratio and varlen token count, compute (S_tree, branches, prefix_frac).
+def compute_grid_params(compression, S_varlen, num_branches=8):
+    """Given compression ratio, varlen token count, and fixed branch count, compute tree params.
 
-    compression = 1 - S_tree / S_varlen
-    For a star/chain tree with b branches and prefix fraction p:
-        S_varlen = S_tree * (b*p + 1-p)
-        p = compression / ((b-1) * (1-compression))
+    Model: num_branches sequences, each of length S_varlen/num_branches.
+    They share a prefix of length P. Tree packing deduplicates the prefix.
 
-    We pick the smallest b such that p <= 0.85.
+    S_tree = P + num_branches * (L - P) = S_varlen - (num_branches - 1) * P
+    compression = 1 - S_tree / S_varlen = (num_branches - 1) * P / S_varlen
+    => P = compression * S_varlen / (num_branches - 1)
+    => prefix_frac = P / S_tree
+
+    Args:
+        compression: fraction of tokens saved by tree packing (0.0 to 1.0)
+        S_varlen: total tokens without compression (num_branches * per_seq_len)
+        num_branches: fixed number of sequences/branches (default: 8)
+
+    Returns:
+        S_tree: total tokens in the packed tree
+        num_branches: same as input (for API consistency)
+        prefix_frac: fraction of S_tree that is shared prefix
     """
-    S_tree = int(S_varlen * (1 - compression))
-    # Find smallest b where p <= 0.85
-    for b in range(2, 100):
-        p = compression / ((b - 1) * (1 - compression))
-        if p <= 0.85:
-            return S_tree, b, p
-    raise ValueError(f"Cannot achieve compression={compression} with reasonable parameters")
+    b = num_branches
+    L = S_varlen // b  # per-sequence length
+    P = int(compression * S_varlen / (b - 1))  # shared prefix length
+    if P > L:
+        raise ValueError(
+            f"Cannot achieve compression={compression} with {b} branches: "
+            f"prefix {P} > per-seq length {L}"
+        )
+    S_tree = S_varlen - (b - 1) * P
+    prefix_frac = P / S_tree if S_tree > 0 else 0.0
+    return S_tree, b, prefix_frac
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +256,8 @@ def timed(fn, warmup=5, iters=20):
 # Forward benchmark
 # ---------------------------------------------------------------------------
 
-def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iters):
+def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iters,
+                  varlen_baseline_ms=None, S_varlen=None, num_branches=None):
     device = torch.device("cuda")
     q = torch.randn(1, S, H, D, device=device, dtype=dtype)
     k = torch.randn(1, S, H_kv, D, device=device, dtype=dtype)
@@ -258,22 +274,27 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
         warmup=warmup, iters=iters,
     )
 
-    # Varlen baseline: expand prefix per branch
-    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
-        q, k, v, cu_node_lens, node_parent
-    )
-    varlen_ms = timed(
-        lambda: flash_attn_varlen_func(
-            q_p, k_p, v_p, cu_seqlens, cu_seqlens,
-            max_seqlen, max_seqlen, causal=True,
-        ),
-        warmup=warmup, iters=iters,
-    )
+    # Varlen baseline: use provided cached result, or compute from tree expansion
+    if varlen_baseline_ms is not None:
+        varlen_ms = varlen_baseline_ms
+        total_varlen_tokens = S_varlen or 0
+        num_branches_out = num_branches or 0
+    else:
+        q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+            q, k, v, cu_node_lens, node_parent
+        )
+        varlen_ms = timed(
+            lambda: flash_attn_varlen_func(
+                q_p, k_p, v_p, cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen, causal=True,
+            ),
+            warmup=warmup, iters=iters,
+        )
+        total_varlen_tokens = q_p.shape[0]
+        num_branches_out = len(branches)
 
     speedup = varlen_ms / tree_ms if tree_ms > 0 else float("inf")
-    total_varlen_tokens = q_p.shape[0]
-    expansion = total_varlen_tokens / S
-    num_branches = len(branches)
+    expansion = total_varlen_tokens / S if S > 0 else 0
 
     # Block mask statistics
     from flash_attn_interface import (
@@ -296,7 +317,7 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
     return {
         "S": S, "topology": topology_name,
         "tree_ms": tree_ms, "varlen_ms": varlen_ms,
-        "speedup": speedup, "num_branches": num_branches,
+        "speedup": speedup, "num_branches": num_branches_out,
         "expansion": expansion, "varlen_tokens": total_varlen_tokens,
         "skip_pct": skip_pct, "elem_pct": elem_pct, "full_pct": full_pct,
         "causal_pct": causal_pct,
@@ -307,7 +328,8 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
 # Backward benchmark
 # ---------------------------------------------------------------------------
 
-def benchmark_bwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iters):
+def benchmark_bwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iters,
+                  varlen_bwd_baseline_ms=None):
     device = torch.device("cuda")
     q = torch.randn(1, S, H, D, device=device, dtype=dtype)
     k = torch.randn(1, S, H_kv, D, device=device, dtype=dtype)
@@ -332,53 +354,53 @@ def benchmark_bwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
         warmup=warmup, iters=iters,
     )
 
-    # Varlen: time forward+backward together, then subtract forward-only
-    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
-        q, k, v, cu_node_lens, node_parent
-    )
-
-    # Build varlen dout (prefix dout to first branch only)
-    # First, figure out total tokens and do a forward to get output shape
-    with torch.no_grad():
-        result = flash_attn_varlen_func(
-            q_p, k_p, v_p, cu_seqlens, cu_seqlens,
-            max_seqlen, max_seqlen, causal=True,
+    if varlen_bwd_baseline_ms is not None:
+        varlen_bwd_ms = varlen_bwd_baseline_ms
+    else:
+        # Varlen: time forward+backward together, then subtract forward-only
+        q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+            q, k, v, cu_node_lens, node_parent
         )
-    out_vl_shape = (result[0] if isinstance(result, tuple) else result).shape
 
-    dout_vl = torch.zeros(out_vl_shape, device=device, dtype=dtype)
-    assigned = torch.zeros(S, dtype=torch.bool)
-    for b_idx, (_leaf, indices) in enumerate(branches):
-        start = cu_seqlens[b_idx].item()
-        for local_pos, global_pos in enumerate(indices):
-            if not assigned[global_pos]:
-                dout_vl[start + local_pos] = dout[0, global_pos]
-                assigned[global_pos] = True
+        # Build varlen dout
+        with torch.no_grad():
+            result = flash_attn_varlen_func(
+                q_p, k_p, v_p, cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen, causal=True,
+            )
+        out_vl_shape = (result[0] if isinstance(result, tuple) else result).shape
 
-    # Varlen forward-only time
-    varlen_fwd_ms = timed(
-        lambda: flash_attn_varlen_func(
-            q_p.detach().requires_grad_(True), k_p.detach().requires_grad_(True),
-            v_p.detach().requires_grad_(True), cu_seqlens, cu_seqlens,
-            max_seqlen, max_seqlen, causal=True,
-        ),
-        warmup=warmup, iters=iters,
-    )
+        dout_vl = torch.zeros(out_vl_shape, device=device, dtype=dtype)
+        assigned = torch.zeros(S, dtype=torch.bool)
+        for b_idx, (_leaf, indices) in enumerate(branches):
+            start = cu_seqlens[b_idx].item()
+            for local_pos, global_pos in enumerate(indices):
+                if not assigned[global_pos]:
+                    dout_vl[start + local_pos] = dout[0, global_pos]
+                    assigned[global_pos] = True
 
-    # Varlen forward+backward time
-    def run_varlen_fwd_bwd():
-        q_tmp = q_p.detach().requires_grad_(True)
-        k_tmp = k_p.detach().requires_grad_(True)
-        v_tmp = v_p.detach().requires_grad_(True)
-        res = flash_attn_varlen_func(
-            q_tmp, k_tmp, v_tmp, cu_seqlens, cu_seqlens,
-            max_seqlen, max_seqlen, causal=True,
+        varlen_fwd_ms = timed(
+            lambda: flash_attn_varlen_func(
+                q_p.detach().requires_grad_(True), k_p.detach().requires_grad_(True),
+                v_p.detach().requires_grad_(True), cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen, causal=True,
+            ),
+            warmup=warmup, iters=iters,
         )
-        out = res[0] if isinstance(res, tuple) else res
-        out.backward(dout_vl)
 
-    varlen_fwd_bwd_ms = timed(run_varlen_fwd_bwd, warmup=warmup, iters=iters)
-    varlen_bwd_ms = max(varlen_fwd_bwd_ms - varlen_fwd_ms, 0.001)
+        def run_varlen_fwd_bwd():
+            q_tmp = q_p.detach().requires_grad_(True)
+            k_tmp = k_p.detach().requires_grad_(True)
+            v_tmp = v_p.detach().requires_grad_(True)
+            res = flash_attn_varlen_func(
+                q_tmp, k_tmp, v_tmp, cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen, causal=True,
+            )
+            out = res[0] if isinstance(res, tuple) else res
+            out.backward(dout_vl)
+
+        varlen_fwd_bwd_ms = timed(run_varlen_fwd_bwd, warmup=warmup, iters=iters)
+        varlen_bwd_ms = max(varlen_fwd_bwd_ms - varlen_fwd_ms, 0.001)
 
     speedup = varlen_bwd_ms / tree_bwd_ms if tree_bwd_ms > 0 else float("inf")
 
@@ -458,14 +480,71 @@ def run_legacy_benchmark(args, dtype):
 # Grid benchmark: parameterized (S_varlen, compression, depth)
 # ---------------------------------------------------------------------------
 
+def _compute_varlen_baseline_fwd(S_varlen, num_branches, H, H_kv, D, dtype, warmup, iters):
+    """Compute varlen baseline: num_branches independent causal sequences of equal length."""
+    device = torch.device("cuda")
+    per_seq = S_varlen // num_branches
+    total_tokens = per_seq * num_branches
+    q_flat = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
+    k_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    v_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    cu_seqlens = torch.arange(0, num_branches + 1, dtype=torch.int32, device=device) * per_seq
+    varlen_ms = timed(
+        lambda: flash_attn_varlen_func(
+            q_flat, k_flat, v_flat, cu_seqlens, cu_seqlens,
+            per_seq, per_seq, causal=True,
+        ),
+        warmup=warmup, iters=iters,
+    )
+    return varlen_ms
+
+
+def _compute_varlen_baseline_bwd(S_varlen, num_branches, H, H_kv, D, dtype, warmup, iters):
+    """Compute varlen backward baseline: num_branches independent causal sequences."""
+    device = torch.device("cuda")
+    per_seq = S_varlen // num_branches
+    total_tokens = per_seq * num_branches
+    q_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    k_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    v_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    cu_seqlens = torch.arange(0, num_branches + 1, dtype=torch.int32, device=device) * per_seq
+
+    # Forward-only time
+    varlen_fwd_ms = timed(
+        lambda: flash_attn_varlen_func(
+            q_flat.detach().requires_grad_(True),
+            k_flat.detach().requires_grad_(True),
+            v_flat.detach().requires_grad_(True),
+            cu_seqlens, cu_seqlens, per_seq, per_seq, causal=True,
+        ),
+        warmup=warmup, iters=iters,
+    )
+    # Forward+backward time
+    dout = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    def run_fwd_bwd():
+        q_tmp = q_flat.detach().requires_grad_(True)
+        k_tmp = k_flat.detach().requires_grad_(True)
+        v_tmp = v_flat.detach().requires_grad_(True)
+        res = flash_attn_varlen_func(
+            q_tmp, k_tmp, v_tmp, cu_seqlens, cu_seqlens,
+            per_seq, per_seq, causal=True,
+        )
+        out = res[0] if isinstance(res, tuple) else res
+        out.backward(dout)
+    varlen_fwd_bwd_ms = timed(run_fwd_bwd, warmup=warmup, iters=iters)
+    return max(varlen_fwd_bwd_ms - varlen_fwd_ms, 0.001)
+
+
 def run_grid_benchmark(args, dtype):
     """Parameterized grid benchmark over (S_varlen, compression, depth)."""
+    num_branches = args.grid_branches
     print(f"{'='*120}")
     print(f"Tree Attention Grid Benchmark — H={args.nheads}, H_kv={args.nheads_kv}, "
-          f"D={args.headdim}, dtype={args.dtype}")
+          f"D={args.headdim}, dtype={args.dtype}, branches={num_branches}")
     print(f"Dimensions: S_varlen={args.grid_seqlens}, compression={args.grid_compressions}, "
           f"depth={args.grid_depths}")
-    print(f"Baseline: flash_attn_varlen_func(causal=True) with prefix expanded per branch")
+    print(f"Baseline: flash_attn_varlen_func(causal=True) with {num_branches} independent "
+          f"sequences of S_varlen/{num_branches} each (fixed per S_varlen)")
     print(f"{'='*120}")
 
     # Forward
@@ -476,10 +555,22 @@ def run_grid_benchmark(args, dtype):
     print("-" * 120)
 
     for S_varlen in args.grid_seqlens:
+        # Compute varlen baseline ONCE per S_varlen
+        print(f"  [baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+              end="", flush=True)
+        varlen_fwd_ms = _compute_varlen_baseline_fwd(
+            S_varlen, num_branches,
+            H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+            dtype=dtype, warmup=args.warmup, iters=args.iters,
+        )
+        print(f"{varlen_fwd_ms:.1f} ms")
+
         for comp in args.grid_compressions:
             for depth in args.grid_depths:
                 try:
-                    S_tree, branches, prefix_frac = compute_grid_params(comp, S_varlen)
+                    S_tree, branches, prefix_frac = compute_grid_params(
+                        comp, S_varlen, num_branches
+                    )
                     topo_fn = lambda S, b=branches, p=prefix_frac, d=depth: \
                         make_parameterized_tree(S, p, b, d)
                     label = f"c{int(comp*100)}_d{depth}"
@@ -487,10 +578,12 @@ def run_grid_benchmark(args, dtype):
                         S_tree, label, topo_fn,
                         H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
                         dtype=dtype, warmup=args.warmup, iters=args.iters,
+                        varlen_baseline_ms=varlen_fwd_ms,
+                        S_varlen=S_varlen, num_branches=num_branches,
                     )
                     print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
                           f"{S_tree:>7} {prefix_frac*100:>4.0f}% "
-                          f"{r['tree_ms']:>10.3f} {r['varlen_ms']:>11.3f} "
+                          f"{r['tree_ms']:>10.3f} {varlen_fwd_ms:>11.3f} "
                           f"{r['speedup']:>7.2f}x "
                           f"{r['skip_pct']:>5.1f}% {r['elem_pct']:>5.1f}% "
                           f"{r['causal_pct']:>5.1f}% {r['full_pct']:>5.1f}%")
@@ -505,10 +598,21 @@ def run_grid_benchmark(args, dtype):
         print("-" * 120)
 
         for S_varlen in args.grid_seqlens:
+            print(f"  [baseline bwd] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+                  end="", flush=True)
+            varlen_bwd_ms = _compute_varlen_baseline_bwd(
+                S_varlen, num_branches,
+                H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+                dtype=dtype, warmup=args.warmup, iters=args.iters,
+            )
+            print(f"{varlen_bwd_ms:.1f} ms")
+
             for comp in args.grid_compressions:
                 for depth in args.grid_depths:
                     try:
-                        S_tree, branches, prefix_frac = compute_grid_params(comp, S_varlen)
+                        S_tree, branches, prefix_frac = compute_grid_params(
+                            comp, S_varlen, num_branches
+                        )
                         topo_fn = lambda S, b=branches, p=prefix_frac, d=depth: \
                             make_parameterized_tree(S, p, b, d)
                         label = f"c{int(comp*100)}_d{depth}"
@@ -516,10 +620,11 @@ def run_grid_benchmark(args, dtype):
                             S_tree, label, topo_fn,
                             H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
                             dtype=dtype, warmup=args.warmup, iters=args.iters,
+                            varlen_bwd_baseline_ms=varlen_bwd_ms,
                         )
                         print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
                               f"{S_tree:>7} "
-                              f"{r['tree_bwd_ms']:>12.3f} {r['varlen_bwd_ms']:>14.3f} "
+                              f"{r['tree_bwd_ms']:>12.3f} {varlen_bwd_ms:>14.3f} "
                               f"{r['bwd_speedup']:>7.2f}x")
                     except Exception as e:
                         print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6}  ERROR: {e}")
@@ -553,6 +658,8 @@ def main():
     parser.add_argument("--grid-depths", type=int, nargs="+",
                         default=[2, 4, 6, 8, 10],
                         help="Tree depths (2=root+leaves, 10=9-node chain+leaves)")
+    parser.add_argument("--grid-branches", type=int, default=8,
+                        help="Fixed number of branches/sequences (default: 8)")
     args = parser.parse_args()
 
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16

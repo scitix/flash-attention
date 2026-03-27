@@ -13,6 +13,8 @@
 #   ./run_tree.sh build-test         - build + run all tests
 #   ./run_tree.sh build-test-fwd     - build + run forward tests
 #   ./run_tree.sh build-test-bwd     - build + run backward tests
+#   ./run_tree.sh bench-blockmask    - benchmark compute_block_mask at various seq lengths
+#   ./run_tree.sh test-blockmask     - run block mask correctness tests
 
 set -e
 cd /mnt/yhuai/flash-attention
@@ -84,6 +86,20 @@ case "${1:-help}" in
   gpu)
     nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
     ;;
+  mini-bench)
+    # Fast iteration: 131k, 80% compression, depth 2 only (fwd + bwd)
+    shift
+    cd hopper
+    python3 benchmark_tree.py --grid --grid-seqlens 131072 --grid-compressions 0.8 --grid-depths 2 "$@"
+    python3 benchmark_tree.py --grid --bwd --grid-seqlens 131072 --grid-compressions 0.8 --grid-depths 2 "$@"
+    ;;
+  build-mini)
+    do_build
+    do_test -k "512-binary-dtype1"
+    cd /mnt/yhuai/flash-attention/hopper
+    python3 benchmark_tree.py --grid --grid-seqlens 131072 --grid-compressions 0.8 --grid-depths 2
+    python3 benchmark_tree.py --grid --bwd --grid-seqlens 131072 --grid-compressions 0.8 --grid-depths 2
+    ;;
   build-test)
     do_build
     do_test -k "dtype1 or backward"
@@ -96,7 +112,15 @@ case "${1:-help}" in
     do_build
     do_test -k "backward"
     ;;
+  bench-blockmask)
+    cd /mnt/yhuai/flash-attention/hopper
+    python3 bench_blockmask.py
+    ;;
+  test-blockmask)
+    cd /mnt/yhuai/flash-attention/hopper
+    python3 -m pytest test_blockmask.py -x -v -s
+    ;;
   *)
-    echo "Usage: $0 {build|build-errors|test|test-fwd|test-bwd|test-all|bench|bench-grid|gpu|build-test|build-test-fwd|build-test-bwd} [args...]"
+    echo "Usage: $0 {build|build-errors|test|test-fwd|test-bwd|test-all|bench|bench-grid|mini-bench|build-mini|gpu|build-test|build-test-fwd|build-test-bwd|bench-blockmask|test-blockmask} [args...]"
     ;;
 esac
