@@ -1354,14 +1354,16 @@ def compute_block_mask(
             if visible_count == 0:
                 block_mask[qb, kb] = 0
             elif visible_count == k_block_sizes[kb]:
-                # Fully visible (no element mask needed) only if:
-                # 1. All K tokens are in the visible ranges of ALL Q tokens
-                # 2. All K tokens satisfy causality for ALL Q rows:
-                #    max(col) <= min(row) => k_end - 1 <= q_start => k_end <= q_start + 1
+                # All K tokens visible to the union of Q nodes.
                 if inter_full[kb] and k_block_ends[kb] <= q_start + 1:
+                    # Fully visible AND causality satisfied for all Q rows.
                     block_mask[qb, kb] = 2
+                elif inter_full[kb]:
+                    # All K tokens visible to ALL nodes, but causality boundary.
+                    # Only need simple col > row check, no tree is_visible().
+                    block_mask[qb, kb] = 3  # causal-only mask
                 else:
-                    block_mask[qb, kb] = 1
+                    block_mask[qb, kb] = 1  # full tree mask
             else:
                 block_mask[qb, kb] = 1
 
@@ -1405,7 +1407,7 @@ def precompute_tree_metadata(
         device = torch.device("cuda")
 
     kBlockM, kBlockN = get_tile_size_fwd_sm90(
-        headdim, headdim_v, is_causal=False, is_local=False
+        headdim, headdim_v, is_causal=True, is_local=False
     )
 
     node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
@@ -1419,7 +1421,7 @@ def precompute_tree_metadata(
 
     N = len(node_parent)
 
-    return {
+    result = {
         "node_ranges": node_ranges.to(device),
         "node_num_ranges": node_num_ranges.to(device),
         "token_to_node": token_to_node.to(device),
@@ -1428,6 +1430,21 @@ def precompute_tree_metadata(
         "max_depth": max_depth,
         "num_nodes": N,
     }
+
+    # Also precompute backward metadata (different tile sizes)
+    kBlockM_bwd, kBlockN_bwd = get_tile_size_bwd_sm90(headdim, headdim_v)
+    block_mask_bwd, _ = compute_block_mask(
+        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+        kBlockM=kBlockM_bwd, kBlockN=kBlockN_bwd,
+    )
+    S = cu_node_lens[-1].item()
+    num_q_blocks_bwd = (S + kBlockM_bwd - 1) // kBlockM_bwd
+    num_k_blocks_bwd = (S + kBlockN_bwd - 1) // kBlockN_bwd
+    n_block_m_range = compute_n_block_m_range(block_mask_bwd, num_q_blocks_bwd, num_k_blocks_bwd)
+    result["block_mask_bwd"] = block_mask_bwd.to(device)
+    result["n_block_m_range"] = n_block_m_range.to(device)
+
+    return result
 
 
 def flash_attn_tree_func(
@@ -1480,7 +1497,7 @@ def flash_attn_tree_func(
         headdim = q.shape[-1]
         headdim_v = v.shape[-1]
         kBlockM, kBlockN = get_tile_size_fwd_sm90(
-            headdim, headdim_v, is_causal=False, is_local=False
+            headdim, headdim_v, is_causal=True, is_local=False
         )
 
         node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
@@ -1600,6 +1617,7 @@ def flash_attn_tree_bwd_func(
     softmax_scale: Optional[float] = None,
     softcap: float = 0.0,
     deterministic: bool = False,
+    tree_metadata: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Tree attention backward using Flash Attention v3 kernel.
 
@@ -1613,6 +1631,7 @@ def flash_attn_tree_bwd_func(
         softmax_scale: Scaling factor (default: 1/sqrt(D))
         softcap: Softcap value (default: 0.0)
         deterministic: Use deterministic backward (default: False)
+        tree_metadata: Optional precomputed metadata from precompute_tree_metadata().
 
     Returns:
         dq: [1, S, H, D]
@@ -1627,36 +1646,46 @@ def flash_attn_tree_bwd_func(
     headdim = q.shape[-1]
     headdim_v = v.shape[-1]
 
-    # Backward tile sizes (tree = non-causal, non-local)
-    kBlockM, kBlockN = get_tile_size_bwd_sm90(headdim, headdim_v)
+    if tree_metadata is not None:
+        # Use precomputed metadata
+        node_ranges_gpu = tree_metadata["node_ranges"]
+        node_num_ranges_gpu = tree_metadata["node_num_ranges"]
+        token_to_node_gpu = tree_metadata["token_to_node"]
+        block_mask_gpu = tree_metadata["block_mask_bwd"]
+        n_block_m_range_gpu = tree_metadata["n_block_m_range"]
+        max_depth = tree_metadata["max_depth"]
+        N = tree_metadata["num_nodes"]
+    else:
+        # Backward tile sizes (tree = non-causal, non-local)
+        kBlockM, kBlockN = get_tile_size_bwd_sm90(headdim, headdim_v)
 
-    # Precompute tree mask data (same as forward but also compute n_block_m_range)
-    node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
-        cu_node_lens, node_parent
-    )
-    token_to_node = compute_token_to_node(cu_node_lens)
+        # Precompute tree mask data (same as forward but also compute n_block_m_range)
+        node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
+            cu_node_lens, node_parent
+        )
+        token_to_node = compute_token_to_node(cu_node_lens)
 
-    # We need the forward block_mask (with fwd tile sizes) for correctness,
-    # but the backward uses its own tile sizes. Recompute with bwd tile sizes.
-    block_mask_tensor, _ = compute_block_mask(
-        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
-        kBlockM=kBlockM, kBlockN=kBlockN,
-    )
+        # We need the forward block_mask (with fwd tile sizes) for correctness,
+        # but the backward uses its own tile sizes. Recompute with bwd tile sizes.
+        block_mask_tensor, _ = compute_block_mask(
+            cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+            kBlockM=kBlockM, kBlockN=kBlockN,
+        )
 
-    S = cu_node_lens[-1].item()
-    num_q_blocks = (S + kBlockM - 1) // kBlockM
-    num_k_blocks = (S + kBlockN - 1) // kBlockN
-    n_block_m_range = compute_n_block_m_range(block_mask_tensor, num_q_blocks, num_k_blocks)
+        S = cu_node_lens[-1].item()
+        num_q_blocks = (S + kBlockM - 1) // kBlockM
+        num_k_blocks = (S + kBlockN - 1) // kBlockN
+        n_block_m_range = compute_n_block_m_range(block_mask_tensor, num_q_blocks, num_k_blocks)
 
-    N = len(node_parent)
+        N = len(node_parent)
 
-    # Move to GPU
-    device = q.device
-    node_ranges_gpu = node_ranges.to(device)
-    node_num_ranges_gpu = node_num_ranges.to(device)
-    token_to_node_gpu = token_to_node.to(device)
-    block_mask_gpu = block_mask_tensor.to(device)
-    n_block_m_range_gpu = n_block_m_range.to(device)
+        # Move to GPU
+        device = q.device
+        node_ranges_gpu = node_ranges.to(device)
+        node_num_ranges_gpu = node_num_ranges.to(device)
+        token_to_node_gpu = token_to_node.to(device)
+        block_mask_gpu = block_mask_tensor.to(device)
+        n_block_m_range_gpu = n_block_m_range.to(device)
 
     # Call C++ backward kernel
     dq, dk, dv = flash_attn_3_gpu.bwd_tree(

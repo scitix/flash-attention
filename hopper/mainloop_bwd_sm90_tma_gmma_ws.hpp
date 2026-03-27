@@ -680,19 +680,32 @@ struct CollectiveMainloopBwdSm90 {
                     Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block);
                 }
             }
-            #pragma unroll
-            for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
-                cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);  // sdQ full, to be written to gmem
-                if (lane_predicate) {
-                    SM90_BULK_REDUCE_ADD::copy(raw_pointer_cast(sdQ(_, warpgroup_idx).data()), raw_pointer_cast(gdQaccum(_, warpgroup_idx, m_block).data()), dQ_TMA_num_bytes, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST));
-                    tma_store_arrive();
+            // Tree attention: skip TMA for invisible blocks (bm==0)
+            bool const tree_skip = params.is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
+            if (tree_skip) {
+                // Consumer skipped compute — just handshake barriers without TMA
+                #pragma unroll
+                for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
+                    cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);
                 }
+                for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
+                    cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);
+                });
+            } else {
+                #pragma unroll
+                for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
+                    cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);  // sdQ full, to be written to gmem
+                    if (lane_predicate) {
+                        SM90_BULK_REDUCE_ADD::copy(raw_pointer_cast(sdQ(_, warpgroup_idx).data()), raw_pointer_cast(gdQaccum(_, warpgroup_idx, m_block).data()), dQ_TMA_num_bytes, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST));
+                        tma_store_arrive();
+                    }
+                }
+                // Note, the for_each() function is required here to ensure `warpgroup_idx` is of type Int<x>.
+                for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
+                    if (lane_predicate) { tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>(); }
+                    cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
+                });
             }
-            // Note, the for_each() function is required here to ensure `warpgroup_idx` is of type Int<x>.
-            for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
-                if (lane_predicate) { tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>(); }
-                cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
-            });
             if constexpr (Deterministic) {
                 Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
             }
@@ -1059,23 +1072,36 @@ struct CollectiveMainloopBwdSm90 {
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
 
         if (params.is_tree) {
-            // Tree mask: 3-way dispatch based on block_mask value
+            // Tree mask: 4-way dispatch based on block_mask value
             auto tree_mask_fn = [&](auto& tSrS, int m_block) {
                 tree_mask.apply(tSrS, m_block, n_block);
             };
             auto tree_no_mask_fn = [](auto& tSrS, int m_block) { };
-            auto tree_full_mask_fn = [](auto& tSrS, int m_block) {
-                #pragma unroll
-                for (int i = 0; i < size(tSrS); ++i) { tSrS(i) = -INFINITY; }
+            auto tree_causal_mask_fn = [&](auto& tSrS, int m_block) {
+                tree_mask.apply_causal_only(tSrS, m_block, n_block);
             };
 
             CUTLASS_PRAGMA_NO_UNROLL
             for (; m_block < m_block_max; ++m_block) {
                 uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
                 if (bm == 0) {
-                    bwd_step(m_block, tree_full_mask_fn);
+                    // Skip: consume pipelines and handle dQ barriers without computing
+                    consumer_wait(pipeline_q, smem_pipe_read);
+                    PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
+                    consumer_wait(pipeline_do, smem_pipe_read_do_cur);
+                    pipeline_do.consumer_release(smem_pipe_read_do_cur);
+                    if constexpr (dQacc_use_TMA) {
+                        int const warp_group_idx = flash::canonical_warp_group_idx_nosync() - 1;
+                        cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warp_group_idx);
+                        cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warp_group_idx);
+                    }
+                    pipeline_q.consumer_release(smem_pipe_read);
+                    ++smem_pipe_read;
+                    if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
                 } else if (bm == 2) {
                     bwd_step(m_block, tree_no_mask_fn);
+                } else if (bm == 3) {
+                    bwd_step(m_block, tree_causal_mask_fn);
                 } else {
                     bwd_step(m_block, tree_mask_fn);
                 }

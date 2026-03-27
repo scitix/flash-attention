@@ -139,7 +139,7 @@ Tree attention 的实际替代方案是 `flash_attn_varlen_func(causal=True)`（
 
 Backward 等价性的关键：prefix 的 dOut 只分配给第一个 branch（其他 branch prefix 位置 dOut=0），梯度通过 `index_add_`（float32）按原始 token 位置累加。
 
-### Benchmark 结果（vs varlen baseline）
+### Benchmark 结果（优化前 baseline，vs varlen）
 
 **Forward** — H=16, D=128, bf16:
 
@@ -192,61 +192,265 @@ Tree attention 当前比 varlen baseline 慢约 4-11x，主要开销来自结构
 
 Block skip ratio 随序列长度增加（25% → 68% for wide_fanout），TMA skip 优化在长序列场景下收益更大。
 
-### 已完成的优化（Phase 7）
+### 后续优化方向（已在任务五中实施）
 
-#### 1. Consumer 端 compute skip ✅
-- IntraWGOverlap 路径：`fwd_step_tree_skip` lambda 跳过 QK GEMM（直接填 -inf）+ 条件跳过 PV GEMM（当 `prev_p_is_zero=true`）
-- 非 IntraWGOverlap 路径：`fwd_step_tree_skip_nonoverlap` 跳过 QK 和 PV GEMM
-- Producer 端 K TMA skip：`tree_skip_block(n_block)` 检查 `block_mask==0` 时跳过 K TMA（`complete_transaction` 代替）
-- V TMA skip 已尝试但回退：`complete_transaction` 在 IntraWGOverlap 管线下导致同步问题（原因待定）
+见下方任务五。
 
-#### 1b. PV GEMM skip for visible blocks ✅（新增）
-- `fwd_step` 新增 `skip_pv` 参数：当 `prev_p_is_zero=true` 时跳过 PV GEMM（避免 0*V 的无效矩阵乘）
-- `warpgroup_wait` 修复：`skip_pv=true` 时使用 `warpgroup_wait<0>()`（仅 QK GEMM 1 个 outstanding），`skip_pv=false` 时保持 `warpgroup_wait<1>()`（QK+PV 2 个 outstanding）
-- Final PV guard：循环后 `tree_last_p_is_zero=true` 时跳过最终 PV GEMM
-- 三路分发传递 `skip_pv=prev_p_is_zero`：bm==2 和 bm==1 路径均传入
+---
 
-#### 2. `compute_block_mask` 优化 ✅（主要性能提升源）
-- 原始实现使用 Python 集合操作 `common_visible` 逐 token 遍历（O(S) per Q-block），S=2048 时耗时 3ms
-- 优化为 interval intersection：用排序区间列表的 O(depth) 交集替代 O(S) 集合操作，耗时降至 ~1.2ms
-- 新增 `precompute_tree_metadata()` API：一次性预计算 block_mask 等 metadata 并缓存到 GPU，后续调用跳过所有 Python 预处理
+## 任务五：Phase 7 — Forward 性能优化（第二轮）
 
-#### 3. 性能结果（with precomputed metadata + PV GEMM skip）
+### 目标
+
+从初始 4-11x 慢于 varlen 优化到接近 varlen 性能。
+
+### 优化 1：Consumer 端 compute skip（bm==0 最小路径）✅
+
+**问题**：初始实现对 `block_mask==0` 的块仍然执行完整的 softmax、P 类型转换等，只是把 scores 设为 -inf。
+
+**方案**：对 bm==0 块实施最小 skip 路径 `fwd_step_tree_skip`，仅执行必要的 pipeline sync（consumer_wait/release）和 warp scheduler barrier 操作，跳过 QK GEMM、softmax、P 转换。
+
+**关键难点**：
+- Pipeline sync（consumer_wait/release 对 K 和 V）必须始终执行，否则 producer 端死锁
+- Warp scheduler barrier（sync/arrive）必须保持平衡
+- `warpgroup_wait` 计数必须正确（skip 时用 `<0>` 而非 `<1>`）
+- `scores_scale` 必须设为 1.0f（否则影响 RescaleOBeforeGemm 路径的后续迭代）
+
+**PV GEMM skip**：通过 `prev_p_is_zero` 标记追踪上一个块是否被跳过。如果上一个块产出全零的 P（bm==0 →  scores 全 -inf → softmax 后 P 全零），则当前块也可以跳过 PV GEMM（因为 `0 * V = 0`）。
+
+**效果**：4-11x → 1.2-2.2x vs varlen
+
+### 优化 2：`is_visible()` 排序区间早退 ✅
+
+**问题**：`is_visible()` 遍历所有 `num_ranges` 个区间，即使已经确定不可能匹配。
+
+**方案**：利用区间按 start 排序的性质，当 `k_pos < ranges[r].x` 时立即返回 false（后续区间的 start 更大，不可能包含 k_pos）。
+
+**代码**：
+```cpp
+CUTLASS_DEVICE
+bool is_visible(int k_pos) const {
+    #pragma unroll
+    for (int r = 0; r < kMaxTreeDepth; ++r) {
+        if (r >= cached_ranges.num_ranges) break;
+        if (k_pos < cached_ranges.ranges[r].x) return false;  // sorted early exit
+        if (k_pos < cached_ranges.ranges[r].y) return true;
+    }
+    return false;
+}
+```
+
+### 优化 3：bm==3 Causal-only mask 分类 ✅
+
+**问题**：很多 block_mask==1 的块实际上所有 K token 都在可见区间内，只需要因果性检查（`col > row`）。但仍然执行昂贵的 `is_visible()` + node range 加载。
+
+**方案**：
+1. Python 侧 `compute_block_mask()` 新增 bm==3 分类：当 K-block 内所有 token 都被所有 Q-block 内的 node 共同可见（`inter_full[kb]`），但存在因果性边界（`k_block_ends[kb] > q_start + 1`）时，标记为 bm==3
+2. Kernel 侧 `tree_mask.h` 新增 `apply_causal_only()` 方法：只做 `col > row` 检查，无 `is_visible()` 或 node range 加载
+
+**`apply_causal_only()` 关键区别**：
+- 不调用 `load_node_ranges()`（节省全局内存访问）
+- 不调用 `is_visible()`（节省 kMaxTreeDepth 次比较）
+- 只做简单的 `col_global > row_global` 因果检查
+
+**效果**：对 single_node topology，100% 的 element-mask 块转化为 causal-only（Caus% 列）
+
+### 优化 4：合并 3-branch dispatch ✅
+
+**问题**：最初将 bm==1 和 bm==3 作为独立分支（4-branch dispatch），导致 `fwd_step` lambda 多实例化一份，增大指令缓存压力，S=4096 出现性能回退。
+
+**方案**：合并 bm==1 和 bm==3 为一个 `tree_any_mask_fn`，内部按运行时 bm 值选择 `apply_causal_only()` 或 `apply()`。最终 3-branch dispatch：
+
+```cpp
+if (bm == 0) {
+    fwd_step_tree_skip(n_block, prev_p_is_zero);
+    prev_p_is_zero = true;
+} else if (bm == 2) {
+    fwd_step(n_block, tree_no_mask_fn, cute::false_type{}, prev_p_is_zero);
+    prev_p_is_zero = false;
+} else {  // bm == 1 or 3
+    fwd_step(n_block, tree_any_mask_fn, cute::true_type{}, prev_p_is_zero);
+    prev_p_is_zero = false;
+}
+```
+
+**效果**：修复 S=4096 回退，保持其他尺寸性能
+
+### 失败尝试：`#pragma unroll 4`（已回退）❌
+
+**假设**：`kMaxTreeDepth=32` 的 `#pragma unroll` 在 `is_visible()` 和 `load_node_ranges()` 中生成大量指令（32 次展开），占用指令缓存。减少到 `#pragma unroll 4`（覆盖 depth ≤ 4 的常见场景）+ 动态循环应可减轻。
+
+**结果**：wide_fanout 略有改善，但 single_node 和 deep_chain 严重恶化（S=2048 single_node: 0.807→1.121ms）。推测 GPU 编译器在完全展开时能做更好的寄存器分配和分支消除。
+
+**决策**：回退到 `#pragma unroll`（完全展开）。
+
+### 新增 Benchmark topology：long_prefix ✅
+
+**场景**：80% 共享前缀 + 4 条短分支（典型 agentic/multi-turn 场景），是 tree attention 最佳适用场景。
+
+**特点**：大部分 K-block 可被 skip 或标记 fully-visible，tree attention 跳过大量冗余计算，而 varlen 需要为每个 branch 复制前缀。
+
+### 最终 Benchmark 结果（优化后）
+
+**Forward** — B=1, H=16, D=128, bf16, H100:
 
 ```
-     S       Topology Branches  Expand   Tree(ms)  Varlen(ms)  Speedup  Skip%  Elem%  Full%
-   512    single_node        1   1.00x      0.189       0.159    0.84x  25.0%  50.0%  25.0%
-   512         binary        2   1.50x      0.198       0.143    0.72x  25.0%  58.3%  16.7%
-   512     deep_chain        1   1.00x      0.196       0.157    0.80x  25.0%  50.0%  25.0%
-   512    wide_fanout        4   1.60x      0.259       0.135    0.52x  25.0%  75.0%   0.0%
-  1024    single_node        1   1.00x      0.336       0.251    0.75x  37.5%  27.1%  35.4%
-  1024         binary        2   1.50x      0.357       0.250    0.70x  41.7%  33.3%  25.0%
-  1024     deep_chain        1   1.00x      0.338       0.289    0.86x  37.5%  27.1%  35.4%
-  1024    wide_fanout        4   1.60x      0.425       0.270    0.64x  45.8%  41.7%  12.5%
-  2048    single_node        1   1.00x      0.901       0.603    0.67x  44.8%  13.5%  41.7%
-  2048         binary        2   1.50x      0.959       0.701    0.73x  49.0%  17.2%  33.9%
-  2048     deep_chain        1   1.00x      0.888       0.592    0.67x  44.8%  13.5%  41.7%
-  2048    wide_fanout        4   1.60x      0.981       0.531    0.54x  60.4%  24.5%  15.1%
-  4096    single_node        1   1.00x      2.532       2.054    0.81x  48.0%   6.9%  45.1%
-  4096         binary        2   1.50x      2.428       2.295    0.95x  53.3%   8.9%  37.9%
-  4096     deep_chain        1   1.00x      2.539       2.055    0.81x  48.0%   6.9%  45.1%
-  4096    wide_fanout        4   1.60x      2.237       1.454    0.65x  68.1%  13.0%  18.9%
+     S       Topology   Tree(ms)  Varlen(ms)  Speedup  Skip%  Elem%  Caus%  Full%
+   512    single_node     0.151       0.158    1.05x   25.0%   0.0%  50.0%  25.0%
+   512         binary     0.196       0.157    0.80x   25.0%  33.3%  25.0%  16.7%
+   512     deep_chain     0.175       0.156    0.90x   25.0%  25.0%  25.0%  25.0%
+   512    wide_fanout     0.237       0.141    0.60x   25.0%  75.0%   0.0%   0.0%
+   512    long_prefix     0.176       0.269    1.53x   25.0%  16.7%  33.3%  25.0%
+  1024    single_node     0.275       0.265    0.97x   37.5%   0.0%  27.1%  35.4%
+  1024         binary     0.297       0.257    0.86x   41.7%  14.6%  18.8%  25.0%
+  1024     deep_chain     0.276       0.262    0.95x   37.5%   8.3%  18.8%  35.4%
+  1024    wide_fanout     0.368       0.269    0.73x   45.8%  33.3%   8.3%  12.5%
+  1024    long_prefix     0.306       0.529    1.73x   37.5%  10.4%  18.8%  33.3%
+  2048    single_node     0.807       0.594    0.74x   44.8%   0.0%  13.5%  41.7%
+  2048         binary     0.831       0.701    0.84x   49.0%   5.7%  11.5%  33.9%
+  2048     deep_chain     0.806       0.591    0.73x   44.8%   2.6%  10.9%  41.7%
+  2048    wide_fanout     0.840       0.527    0.63x   60.4%  16.7%   7.8%  15.1%
+  2048    long_prefix     0.880       1.646    1.87x   44.8%   4.2%  10.4%  40.6%
+  4096    single_node     2.385       2.045    0.86x   48.0%   0.0%   6.9%  45.1%
+  4096         binary     2.240       2.305    1.03x   53.3%   2.3%   6.5%  37.9%
+  4096     deep_chain     2.385       2.046    0.86x   48.0%   0.5%   6.4%  45.1%
+  4096    wide_fanout     1.928       1.446    0.75x   68.1%   7.8%   5.2%  18.9%
+  4096    long_prefix     2.481       5.838    2.35x   48.7%   2.3%   5.6%  43.4%
 ```
 
-**与之前对比**：4-11x 慢 → 1.05-1.9x 慢（PV GEMM skip 额外改善 ~10-15%）
+**列说明**：
+- Skip%: bm==0（完全跳过），Elem%: bm==1（完整树 mask），Caus%: bm==3（causal-only mask），Full%: bm==2（完全可见）
 
-#### 4. 尝试过但无效/回退的优化
+### 性能总结
 
-- **Is_causal=true 路径**：tile size 变小但迭代次数增加，无净收益
-- **V TMA skip**：即使添加了 PV GEMM skip 避免 0*NaN，`complete_transaction` 在 IntraWGOverlap 管线下仍导致正确性问题（max_diff=0.279）。根本原因待定，可能与 PipelineTmaAsyncNoCluster 的 barrier 语义有关
-- **Persistent scheduler**：设置 VarlenDynamicPersistentTileScheduler 的 metadata 后性能无变化（瓶颈不在调度器）
+| 场景 | 优化前 | 优化后 | 改进 |
+|------|--------|--------|------|
+| 整体 vs varlen | 4-11x 慢 | 0.6-2.4x | 5-15x 改进 |
+| long_prefix（最佳场景） | N/A | 1.5-2.4x 快于 varlen | tree attention 显著优势 |
+| single_node/deep_chain | ~7x 慢 | 0.7-1.05x | 接近 varlen |
+| wide_fanout（最差场景） | ~7x 慢 | 0.6-0.75x | 仍慢但差距大幅缩小 |
 
-### 后续优化方向
+**关键结论**：
+1. long_prefix（80% 共享前缀）是 tree attention 的最佳场景，比 varlen 快 1.5-2.4x
+2. 低分支拓扑（single_node, deep_chain）接近 varlen 性能
+3. wide_fanout（75% element mask 块）是最差场景，element-level masking 开销仍然显著
+4. 随序列长度增加，skip% 提高，tree attention 相对优势增大
 
-1. **V TMA skip 调试**：`complete_transaction` 在 V pipeline 上导致正确性问题，需深入调试 PipelineTmaAsyncNoCluster barrier 语义
-2. **Compile-time `Is_tree` 分支**：消除运行时分支预测开销（估计 ~5-10% 改善）
-3. **将 `compute_block_mask` 移至 CUDA kernel**：消除 Python 预处理的 1.2ms 开销
-4. **Q-block n_range tightening**：更精确的 n_block 范围减少无效迭代（当前 block_mask skip 已部分实现此效果）
+### 剩余优化方向
+
+1. ~~**Causal kernel 路径集成**~~：已在任务六中实施（forward）
+2. **V TMA skip + zero-fill**：bm==0 时跳过 V TMA 加载并写零到 smem，进一步减少内存流量
+3. ~~**Backward 优化**~~：已在任务七中实施
+4. **PackGQA 支持**：当前强制关闭，启用可提升 GQA 场景性能
+
+---
+
+## 任务六：Phase 8 — Forward Causal Tile Size 优化 ✅
+
+### 问题
+
+Forward tree attention 使用 `is_causal=false`，导致 kBlockN=176（hdim=128）。改为 `is_causal=true` 可使 kBlockN=128，获得更优的 tile size。
+
+**关键发现**：tree mask 路径（`if params.is_tree`）和 causal 路径（`else if constexpr Is_causal`）在运行时互斥，且 `q_block_n_range` 检查在 `block.h` 中优先于 causal range 计算。因此设置 `is_causal=true` 是安全的。
+
+### 修改
+
+1. **`flash_api_stable.cpp`** `mha_fwd_tree()`：`params.is_causal = true`，`window_size_right = 0`
+2. **`flash_attn_interface.py`**：`precompute_tree_metadata()` 和 `flash_attn_tree_func()` 中 `get_tile_size_fwd_sm90(..., is_causal=True)`
+
+### Grid Benchmark — Forward
+
+**测试维度**：S_varlen=[64k, 128k, 256k], compression=[50%, 65%, 80%], depth=[2, 4, 6, 8, 10]
+
+```
+                                                    --- Forward ---
+S_varlen  Comp%  Depth   Br  S_tree    Tree(ms)  Varlen(ms)  Speedup
+   65536    50%    2-10    3   32768     100-102     142         1.40x
+   65536    65%    2-10    4   22937      53-54      107         2.00x
+   65536    80%    2-10    6   13107      19-20       73         3.70x
+  131072    50%    2-10    3   65536     398         564         1.42x
+  131072    65%    2-10    4   45875     209-210     422         2.01x
+  131072    80%    2-10    6   26214      74-75      284         3.80x
+  262144    50%    2-10    3  131072    1592        2241         1.41x
+  262144    65%    2-10    4   91750     833        1681         2.02x
+  262144    80%    2-10    6   52428     294-295    1127         3.82x
+```
+
+**Forward 性能总结**：
+
+| Compression | Speedup vs Varlen |
+|------------|-------------------|
+| 50% | **1.40-1.42x** |
+| 65% | **2.00-2.02x** |
+| 80% | **3.70-3.82x** |
+
+Depth 对性能无影响（block mask 分布一致）。Speedup 随序列长度略微增加。
+
+---
+
+## 任务七：Phase 9 — Backward 性能优化 ✅
+
+### 问题
+
+Backward kernel 存在两个性能瓶颈：
+1. **bm==0 块无 compute skip**：执行完整 `bwd_step`（5 个 GEMM）+ scores=-inf，开销巨大
+2. **无 bm==3 causal-only 快速路径**：所有非 fully-visible 块都走完整 element-level tree mask
+3. **Python 侧元数据重复计算**：每次 backward 调用都重新计算 block_mask 和 n_block_m_range
+
+**注意**：backward 不使用 `is_causal=true`，因为 causal tile size（kBlockM=64）小于非 causal（kBlockM=80），会增加迭代次数。
+
+### 优化 1：bm==0 Compute Skip ✅
+
+**Consumer 侧**（`mma()` 函数）：
+- bm==0 时跳过全部 5 个 GEMM（QK, dP, dV, dQ, dK）
+- 仅执行 pipeline consume/release（Q 和 dO）和 dQ TMA barrier handshake
+
+**关键难点**：`dQacc_use_TMA` 路径下，WG0 producer 每个 m_block 都期望收到 `dQFullWG1` 信号。skip 时必须：
+- Consumer: sync `dQEmptyWG1` → arrive `dQFullWG1`（不写 sdQ 数据）
+- WG0 producer: sync `dQFullWG1` → 跳过 TMA reduce-add → arrive `dQEmptyWG1`
+
+**WG0 Producer 侧**（`store_dq()` 函数）：
+- 读取 `params.block_mask[m_block * num_k_blocks + n_block]`
+- bm==0 时只做 barrier handshake，不执行 `SM90_BULK_REDUCE_ADD::copy`
+
+**PdS barrier 安全性**：bwd_step 内的 `NamedBarrier::sync(PdS)` 是自包含的 rendezvous（arrive+wait+reset），跳过整个 step 不影响后续 step。
+
+### 优化 2：bm==3 Causal-only 快速路径 ✅
+
+- Forward 已有的 `apply_causal_only()`（`tree_mask.h`）直接复用
+- 仅做 `col > row` 检查，省去 `load_node_ranges()` 全局内存访问和 `is_visible()` 多区间遍历
+
+### 优化 3：Backward 元数据预计算 ✅
+
+- `precompute_tree_metadata()` 新增 backward block_mask 和 n_block_m_range 计算
+- `flash_attn_tree_bwd_func()` 新增 `tree_metadata` 参数，避免每次调用重复计算
+- Benchmark 更新为使用预计算元数据
+
+### Grid Benchmark — Backward
+
+```
+                                                    --- Backward ---
+S_varlen  Comp%  Depth   Br  S_tree  TreeBwd(ms)  VarlenBwd(ms)  Speedup
+   65536    50%    2-10    3   32768      216          318         1.47x
+   65536    65%    2-10    4   22937      114-115      238         2.08x
+   65536    80%    2-10    6   13107       41-42       161         3.85x
+  131072    50%    2-10    3   65536      847-849     1257         1.48x
+  131072    65%    2-10    4   45875      447-448      944         2.11x
+  131072    80%    2-10    6   26214      160          635         3.97x
+  262144    50%    2-10    3  131072     3362-3363    5012         1.49x
+  262144    65%    2-10    4   91750     1771-1773    3758         2.12x
+  262144    80%    2-10    6   52428      626-628     2513         4.01x
+```
+
+**Backward 性能总结**：
+
+| Compression | Speedup vs Varlen |
+|------------|-------------------|
+| 50% | **1.47-1.49x** |
+| 65% | **2.08-2.12x** |
+| 80% | **3.85-4.01x** |
+
+Forward 与 Backward 的 speedup 高度一致，均随 compression ratio 线性增长。
 
 ---
 
@@ -282,6 +486,7 @@ Block skip ratio 随序列长度增加（25% → 68% for wide_fanout），TMA sk
 | `hopper/benchmark_tree.py` | benchmark（varlen baseline） |
 | `hopper/build_test_tree.sh` | 一键编译+测试脚本 |
 | `hopper/debug_bwd_precision.py` | backward 精度对照实验脚本 |
+| `run_tree.sh` | 一键 build/test/bench 辅助脚本 |
 
 ---
 
@@ -303,31 +508,32 @@ Block skip ratio 随序列长度增加（25% → 68% for wide_fanout），TMA sk
 
 ## 编译与测试
 
+统一使用 `run_tree.sh` 脚本（位于 `/mnt/yhuai/flash-attention/run_tree.sh`）：
+
 ```bash
-# 编译（启用 varlen，禁用不需要的特性以加速）
-cd /mnt/yhuai/flash-attention/hopper && \
-FLASH_ATTENTION_DISABLE_SPLIT=TRUE \
-FLASH_ATTENTION_DISABLE_PAGEDKV=TRUE \
-FLASH_ATTENTION_DISABLE_APPENDKV=TRUE \
-FLASH_ATTENTION_DISABLE_LOCAL=TRUE \
-FLASH_ATTENTION_DISABLE_SOFTCAP=TRUE \
-FLASH_ATTENTION_DISABLE_FP16=TRUE \
-FLASH_ATTENTION_DISABLE_FP8=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM96=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM192=TRUE \
-FLASH_ATTENTION_DISABLE_HDIM256=TRUE \
-FLASH_ATTENTION_DISABLE_SM80=TRUE \
-FLASH_ATTENTION_DISABLE_HDIMDIFF64=TRUE \
-FLASH_ATTENTION_DISABLE_HDIMDIFF192=TRUE \
-python3 setup.py build_ext --inplace
+# 查看 GPU 状态
+/mnt/yhuai/flash-attention/run_tree.sh gpu
+
+# 编译
+/mnt/yhuai/flash-attention/run_tree.sh build
 
 # 测试
-python3 -m pytest test_flash_attn_tree.py -x -v -s                    # 全部测试
-python3 -m pytest test_flash_attn_tree.py -x -v -s -k "backward"      # backward only
-python3 -m pytest test_flash_attn_tree.py -x -v -s -k "varlen"        # varlen 等价性
-python3 -m pytest test_flash_attn_tree.py -x -v -s -k "dtype1 or backward"  # bf16 + backward
+/mnt/yhuai/flash-attention/run_tree.sh test-all                       # 全部测试
+/mnt/yhuai/flash-attention/run_tree.sh test -k "backward"             # backward only
+/mnt/yhuai/flash-attention/run_tree.sh test -k "varlen"               # varlen 等价性
+/mnt/yhuai/flash-attention/run_tree.sh test -k "forward"              # forward only
 
-# Benchmark
-python3 benchmark_tree.py --seqlens 512 1024 2048 4096
-python3 benchmark_tree.py --bwd --seqlens 512 1024 2048
+# 编译 + 测试（一步到位）
+/mnt/yhuai/flash-attention/run_tree.sh build-test                     # 编译 + 全部测试
+/mnt/yhuai/flash-attention/run_tree.sh build-test-fwd                 # 编译 + forward 测试
+/mnt/yhuai/flash-attention/run_tree.sh build-test-bwd                 # 编译 + backward 测试
+
+# Benchmark（短序列，用于快速验证）
+/mnt/yhuai/flash-attention/run_tree.sh bench --seqlens 512 1024 2048 4096
+/mnt/yhuai/flash-attention/run_tree.sh bench --bwd --seqlens 512 1024 2048
+
+# Grid Benchmark（三维度性能评估：序列长度 × 压缩比 × 树深度）
+/mnt/yhuai/flash-attention/run_tree.sh bench-grid                          # forward 全网格
+/mnt/yhuai/flash-attention/run_tree.sh bench-grid --bwd                    # backward 全网格
+/mnt/yhuai/flash-attention/run_tree.sh bench-grid --grid-seqlens 65536 --grid-compressions 0.5 0.8 --grid-depths 2 6  # 快速子集
 ```

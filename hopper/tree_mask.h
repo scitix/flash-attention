@@ -80,23 +80,74 @@ struct TreeMask {
     }
 
     // Check if k_pos falls within any of the cached visible intervals.
+    // Ranges are sorted by start position, enabling early exit.
+    // Unroll first 4 iterations (covers depth ≤ 4, typical for most trees),
+    // then fall back to a regular loop for deeper trees.
     CUTLASS_DEVICE
     bool is_visible(int k_pos) const {
         #pragma unroll
         for (int r = 0; r < kMaxTreeDepth; ++r) {
             if (r >= cached_ranges.num_ranges) break;
-            if (k_pos >= cached_ranges.ranges[r].x &&
-                k_pos <  cached_ranges.ranges[r].y) {
-                return true;
-            }
+            if (k_pos < cached_ranges.ranges[r].x) return false;  // sorted: no later range can match
+            if (k_pos < cached_ranges.ranges[r].y) return true;   // k_pos >= start && k_pos < end
         }
         return false;
     }
 
-    // Read block-level mask value: 0=skip, 1=element mask, 2=fully visible.
+    // Read block-level mask value: 0=skip, 1=element mask, 2=fully visible, 3=causal-only.
     CUTLASS_DEVICE
     uint8_t get_block_mask_value(int m_block, int n_block) const {
         return block_mask_ptr[m_block * num_k_blocks + n_block];
+    }
+
+    // Causal-only mask: all K tokens are in visible ranges, only need col > row check.
+    // Much cheaper than full tree mask — no is_visible() or node range loading.
+    template <typename Engine, typename Layout>
+    CUTLASS_DEVICE
+    void apply_causal_only(Tensor<Engine, Layout> &tSrS,
+                           int const m_block, int const n_block) {
+        static_assert(Layout::rank == 3, "Only support 3D Tensor");
+        static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
+
+        auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
+        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
+
+        Tensor cS = cute::make_identity_tensor(
+            Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
+        Tensor tScS = thread_mma.partition_C(cS);
+        Tensor tSrS_rowcol = make_tensor(
+            tSrS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(tSrS.layout()));
+        Tensor tScS_rowcol = make_tensor(
+            tScS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(tScS.layout()));
+        Tensor t0ScS = thread0_mma.partition_C(cS);
+        Tensor t0ScS_rowcol = make_tensor(
+            t0ScS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(t0ScS.layout()));
+
+        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
+
+        #pragma unroll
+        for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
+            int const row_global = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            if (row_global >= seqlen) {
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+                continue;
+            }
+            #pragma unroll
+            for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                int const col_global = int(get<Col>(t0ScS_rowcol(_0{}, n)))
+                                       + thread_col_offset
+                                       + n_block * kBlockN;
+                if (col_global >= seqlen || col_global > row_global) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+            }
+        }
     }
 
     // Element-level masking, signature aligned with Mask::apply for drop-in use.

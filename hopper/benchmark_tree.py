@@ -74,12 +74,93 @@ def make_deep_chain(S: int, depth: int = 4):
     return cu_node_lens, node_parent
 
 
+def make_long_prefix(S: int, fan: int = 4):
+    """Long shared prefix (80%) with short branches — typical agentic scenario."""
+    root_len = max(int(S * 0.8), 1)
+    remaining = S - root_len
+    base = max(remaining // fan, 1)
+    lengths = [root_len]
+    for i in range(fan):
+        l = base if i < fan - 1 else remaining - base * (fan - 1)
+        lengths.append(l)
+    cu = [0]
+    for l in lengths:
+        cu.append(cu[-1] + l)
+    cu_node_lens = torch.tensor(cu, dtype=torch.int32)
+    node_parent = torch.tensor([-1] + [0] * fan, dtype=torch.int32)
+    return cu_node_lens, node_parent
+
+
 TOPOLOGIES = {
     "single_node": make_single_node,
     "binary": make_binary_tree,
     "deep_chain": make_deep_chain,
     "wide_fanout": make_wide_fanout,
+    "long_prefix": make_long_prefix,
 }
+
+
+# ---------------------------------------------------------------------------
+# Parameterized topology generator for grid benchmark
+# ---------------------------------------------------------------------------
+
+def make_parameterized_tree(S_tree, prefix_frac, num_branches, depth):
+    """Create a parameterized tree: chain of (depth-1) internal nodes + num_branches leaves.
+
+    Args:
+        S_tree: total token count in the tree
+        prefix_frac: fraction of tokens in the shared prefix (chain)
+        num_branches: number of leaf branches (children of last chain node)
+        depth: tree depth (2 = root + leaves, 10 = 9-node chain + leaves)
+    """
+    chain_len = depth - 1  # number of internal nodes
+    chain_tokens = max(int(S_tree * prefix_frac), chain_len)
+    leaf_tokens = S_tree - chain_tokens
+
+    # Distribute chain tokens across internal nodes
+    chain_per_node = chain_tokens // chain_len
+    lengths = [chain_per_node] * chain_len
+    lengths[-1] += chain_tokens - chain_per_node * chain_len
+
+    # Distribute leaf tokens across branches
+    leaf_per_branch = leaf_tokens // num_branches
+    for i in range(num_branches):
+        l = leaf_per_branch if i < num_branches - 1 else leaf_tokens - leaf_per_branch * (num_branches - 1)
+        lengths.append(l)
+
+    cu = [0]
+    for l in lengths:
+        cu.append(cu[-1] + l)
+    cu_node_lens = torch.tensor(cu, dtype=torch.int32)
+
+    # Parents: chain 0->1->...->chain_len-1, then leaves all child of chain_len-1
+    parents = [-1]
+    for i in range(1, chain_len):
+        parents.append(i - 1)
+    for _ in range(num_branches):
+        parents.append(chain_len - 1)
+    node_parent = torch.tensor(parents, dtype=torch.int32)
+
+    return cu_node_lens, node_parent
+
+
+def compute_grid_params(compression, S_varlen):
+    """Given compression ratio and varlen token count, compute (S_tree, branches, prefix_frac).
+
+    compression = 1 - S_tree / S_varlen
+    For a star/chain tree with b branches and prefix fraction p:
+        S_varlen = S_tree * (b*p + 1-p)
+        p = compression / ((b-1) * (1-compression))
+
+    We pick the smallest b such that p <= 0.85.
+    """
+    S_tree = int(S_varlen * (1 - compression))
+    # Find smallest b where p <= 0.85
+    for b in range(2, 100):
+        p = compression / ((b - 1) * (1 - compression))
+        if p <= 0.85:
+            return S_tree, b, p
+    raise ValueError(f"Cannot achieve compression={compression} with reasonable parameters")
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +280,7 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
         compute_node_attn_ranges, compute_token_to_node,
         compute_block_mask, get_tile_size_fwd_sm90,
     )
-    kBlockM, kBlockN = get_tile_size_fwd_sm90(D, D, is_causal=False, is_local=False)
+    kBlockM, kBlockN = get_tile_size_fwd_sm90(D, D, is_causal=True, is_local=False)
     node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(cu_node_lens, node_parent)
     token_to_node = compute_token_to_node(cu_node_lens)
     block_mask, _ = compute_block_mask(
@@ -210,6 +291,7 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
     skip_pct = (block_mask == 0).sum().item() / total_blocks * 100 if total_blocks else 0
     elem_pct = (block_mask == 1).sum().item() / total_blocks * 100 if total_blocks else 0
     full_pct = (block_mask == 2).sum().item() / total_blocks * 100 if total_blocks else 0
+    causal_pct = (block_mask == 3).sum().item() / total_blocks * 100 if total_blocks else 0
 
     return {
         "S": S, "topology": topology_name,
@@ -217,6 +299,7 @@ def benchmark_fwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
         "speedup": speedup, "num_branches": num_branches,
         "expansion": expansion, "varlen_tokens": total_varlen_tokens,
         "skip_pct": skip_pct, "elem_pct": elem_pct, "full_pct": full_pct,
+        "causal_pct": causal_pct,
     }
 
 
@@ -232,14 +315,19 @@ def benchmark_bwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
 
     cu_node_lens, node_parent = topology_fn(S)
 
+    # Precompute tree metadata (one-time cost, not included in timing)
+    tree_meta = precompute_tree_metadata(cu_node_lens, node_parent, D, D, device)
+
     # Tree forward (needed for backward)
-    out_tree, lse_tree = flash_attn_tree_func(q, k, v, cu_node_lens, node_parent)
+    out_tree, lse_tree = flash_attn_tree_func(q, k, v, cu_node_lens, node_parent,
+                                               tree_metadata=tree_meta)
     dout = torch.randn_like(out_tree)
 
     # Tree backward
     tree_bwd_ms = timed(
         lambda: flash_attn_tree_bwd_func(
             dout, q, k, v, out_tree, lse_tree, cu_node_lens, node_parent,
+            tree_metadata=tree_meta,
         ),
         warmup=warmup, iters=iters,
     )
@@ -305,21 +393,8 @@ def benchmark_bwd(S, topology_name, topology_fn, H, H_kv, D, dtype, warmup, iter
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
-    parser = argparse.ArgumentParser(description="Benchmark tree attention vs varlen baseline")
-    parser.add_argument("--seqlens", type=int, nargs="+", default=[512, 1024, 2048, 4096])
-    parser.add_argument("--topologies", type=str, nargs="+", default=list(TOPOLOGIES.keys()))
-    parser.add_argument("--headdim", type=int, default=128)
-    parser.add_argument("--nheads", type=int, default=16)
-    parser.add_argument("--nheads-kv", type=int, default=16)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--iters", type=int, default=20)
-    parser.add_argument("--bwd", action="store_true", help="Also benchmark backward")
-    parser.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16"])
-    args = parser.parse_args()
-
-    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
-
+def run_legacy_benchmark(args, dtype):
+    """Original benchmark with named topologies."""
     print(f"{'='*100}")
     print(f"Tree Attention Benchmark — H={args.nheads}, H_kv={args.nheads_kv}, "
           f"D={args.headdim}, dtype={args.dtype}")
@@ -330,8 +405,8 @@ def main():
     print(f"\n{'--- Forward ---':^100}")
     print(f"{'S':>6} {'Topology':>14} {'Branches':>8} {'Expand':>7} "
           f"{'Tree(ms)':>10} {'Varlen(ms)':>11} {'Speedup':>8} "
-          f"{'Skip%':>6} {'Elem%':>6} {'Full%':>6}")
-    print("-" * 100)
+          f"{'Skip%':>6} {'Elem%':>6} {'Caus%':>6} {'Full%':>6}")
+    print("-" * 110)
 
     for S in args.seqlens:
         for topo_name in args.topologies:
@@ -348,7 +423,8 @@ def main():
                       f"{r['expansion']:>6.2f}x "
                       f"{r['tree_ms']:>10.3f} {r['varlen_ms']:>11.3f} "
                       f"{r['speedup']:>7.2f}x "
-                      f"{r['skip_pct']:>5.1f}% {r['elem_pct']:>5.1f}% {r['full_pct']:>5.1f}%")
+                      f"{r['skip_pct']:>5.1f}% {r['elem_pct']:>5.1f}% "
+                      f"{r['causal_pct']:>5.1f}% {r['full_pct']:>5.1f}%")
             except Exception as e:
                 print(f"{S:>6} {topo_name:>14} ERROR: {e}")
 
@@ -376,6 +452,115 @@ def main():
 
     print(f"\n{'='*100}")
     print("Done.")
+
+
+# ---------------------------------------------------------------------------
+# Grid benchmark: parameterized (S_varlen, compression, depth)
+# ---------------------------------------------------------------------------
+
+def run_grid_benchmark(args, dtype):
+    """Parameterized grid benchmark over (S_varlen, compression, depth)."""
+    print(f"{'='*120}")
+    print(f"Tree Attention Grid Benchmark — H={args.nheads}, H_kv={args.nheads_kv}, "
+          f"D={args.headdim}, dtype={args.dtype}")
+    print(f"Dimensions: S_varlen={args.grid_seqlens}, compression={args.grid_compressions}, "
+          f"depth={args.grid_depths}")
+    print(f"Baseline: flash_attn_varlen_func(causal=True) with prefix expanded per branch")
+    print(f"{'='*120}")
+
+    # Forward
+    print(f"\n{'--- Forward ---':^120}")
+    print(f"{'S_varlen':>8} {'Comp%':>6} {'Depth':>6} {'Br':>4} {'S_tree':>7} {'Pfx%':>5} "
+          f"{'Tree(ms)':>10} {'Varlen(ms)':>11} {'Speedup':>8} "
+          f"{'Skip%':>6} {'Elem%':>6} {'Caus%':>6} {'Full%':>6}")
+    print("-" * 120)
+
+    for S_varlen in args.grid_seqlens:
+        for comp in args.grid_compressions:
+            for depth in args.grid_depths:
+                try:
+                    S_tree, branches, prefix_frac = compute_grid_params(comp, S_varlen)
+                    topo_fn = lambda S, b=branches, p=prefix_frac, d=depth: \
+                        make_parameterized_tree(S, p, b, d)
+                    label = f"c{int(comp*100)}_d{depth}"
+                    r = benchmark_fwd(
+                        S_tree, label, topo_fn,
+                        H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+                        dtype=dtype, warmup=args.warmup, iters=args.iters,
+                    )
+                    print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
+                          f"{S_tree:>7} {prefix_frac*100:>4.0f}% "
+                          f"{r['tree_ms']:>10.3f} {r['varlen_ms']:>11.3f} "
+                          f"{r['speedup']:>7.2f}x "
+                          f"{r['skip_pct']:>5.1f}% {r['elem_pct']:>5.1f}% "
+                          f"{r['causal_pct']:>5.1f}% {r['full_pct']:>5.1f}%")
+                except Exception as e:
+                    print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6}  ERROR: {e}")
+
+    # Backward
+    if args.bwd:
+        print(f"\n{'--- Backward ---':^120}")
+        print(f"{'S_varlen':>8} {'Comp%':>6} {'Depth':>6} {'Br':>4} {'S_tree':>7} "
+              f"{'TreeBwd(ms)':>12} {'VarlenBwd(ms)':>14} {'Speedup':>8}")
+        print("-" * 120)
+
+        for S_varlen in args.grid_seqlens:
+            for comp in args.grid_compressions:
+                for depth in args.grid_depths:
+                    try:
+                        S_tree, branches, prefix_frac = compute_grid_params(comp, S_varlen)
+                        topo_fn = lambda S, b=branches, p=prefix_frac, d=depth: \
+                            make_parameterized_tree(S, p, b, d)
+                        label = f"c{int(comp*100)}_d{depth}"
+                        r = benchmark_bwd(
+                            S_tree, label, topo_fn,
+                            H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+                            dtype=dtype, warmup=args.warmup, iters=args.iters,
+                        )
+                        print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
+                              f"{S_tree:>7} "
+                              f"{r['tree_bwd_ms']:>12.3f} {r['varlen_bwd_ms']:>14.3f} "
+                              f"{r['bwd_speedup']:>7.2f}x")
+                    except Exception as e:
+                        print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6}  ERROR: {e}")
+
+    print(f"\n{'='*120}")
+    print("Done.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Benchmark tree attention vs varlen baseline")
+    # Legacy mode args
+    parser.add_argument("--seqlens", type=int, nargs="+", default=[512, 1024, 2048, 4096])
+    parser.add_argument("--topologies", type=str, nargs="+", default=list(TOPOLOGIES.keys()))
+    # Common args
+    parser.add_argument("--headdim", type=int, default=128)
+    parser.add_argument("--nheads", type=int, default=16)
+    parser.add_argument("--nheads-kv", type=int, default=16)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--bwd", action="store_true", help="Also benchmark backward")
+    parser.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16"])
+    # Grid mode args
+    parser.add_argument("--grid", action="store_true",
+                        help="Run parameterized grid benchmark over (S_varlen, compression, depth)")
+    parser.add_argument("--grid-seqlens", type=int, nargs="+",
+                        default=[64*1024, 128*1024, 256*1024],
+                        help="Pre-compression (varlen) token counts")
+    parser.add_argument("--grid-compressions", type=float, nargs="+",
+                        default=[0.5, 0.65, 0.8],
+                        help="Tree compression ratios (0.5=50%% savings, 0.8=80%% savings)")
+    parser.add_argument("--grid-depths", type=int, nargs="+",
+                        default=[2, 4, 6, 8, 10],
+                        help="Tree depths (2=root+leaves, 10=9-node chain+leaves)")
+    args = parser.parse_args()
+
+    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
+
+    if args.grid:
+        run_grid_benchmark(args, dtype)
+    else:
+        run_legacy_benchmark(args, dtype)
 
 
 if __name__ == "__main__":

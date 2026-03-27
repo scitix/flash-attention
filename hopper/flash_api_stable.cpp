@@ -1857,11 +1857,14 @@ mha_fwd_tree(Tensor q,            // (1, S, H, D)
     params.is_bf16 = q_type == torch::headeronly::ScalarType::BFloat16;
     params.is_fp32 = false;
     params.is_e4m3 = false;
-    params.is_causal = false;
+    // Use causal kernel path for tree attention: gets optimal tile sizes
+    // (kBlockN=128 vs 176 for hdim=128) and enables early-exit optimizations.
+    // Tree mask (params.is_tree) overrides causal masking at runtime.
+    params.is_causal = true;
     params.is_local = false;
     params.is_rotary_interleaved = false;
-    params.window_size_left = seqlen - 1;
-    params.window_size_right = seqlen - 1;
+    params.window_size_left = -1;
+    params.window_size_right = 0;
     params.attention_chunk = 0;
 
     params.num_splits = 1;
