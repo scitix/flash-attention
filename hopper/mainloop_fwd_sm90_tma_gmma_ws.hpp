@@ -1344,8 +1344,17 @@ struct CollectiveMainloopFwdSm90 {
                 // Initialize based on first block's bm: if bm==0, P from first iteration is zero.
                 // n_block was already decremented after first iteration, so first block is n_block+1.
                 bool prev_p_is_zero = (tree_mask.get_block_mask_value(m_block, n_block + 1) == 0);
+                // Find boundary: scan from bottom, find first n_block that is NOT bm==2
+                auto find_nomask_end = [&](int m_blk, int n_min, int n_max) -> int {
+                    for (int n = n_min; n < n_max; ++n) {
+                        if (params.block_mask[m_blk * params.num_k_blocks + n] != 2) return n;
+                    }
+                    return n_max;
+                };
+                int const nomask_end = find_nomask_end(m_block, n_block_min, n_block + 1);
+                // Phase 1: masked/boundary blocks (near causal diagonal)
                 #pragma unroll 1
-                for (; n_block >= n_block_min; --n_block) {
+                for (; n_block >= nomask_end; --n_block) {
                     uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
                     if (bm == 0) {
                         fwd_step_tree_skip(n_block, /*skip_pv=*/prev_p_is_zero);
@@ -1357,6 +1366,13 @@ struct CollectiveMainloopFwdSm90 {
                         fwd_step(n_block, tree_any_mask_fn, cute::true_type{} /*check_inf*/, /*skip_pv=*/prev_p_is_zero);
                         prev_p_is_zero = false;
                     }
+                }
+                // Phase 2: contiguous no-mask blocks (single fwd_step instantiation)
+                // First Phase 2 iteration bridges prev_p_is_zero from Phase 1.
+                #pragma unroll 1
+                for (; n_block >= n_block_min; --n_block) {
+                    fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*check_inf*/, /*skip_pv=*/prev_p_is_zero);
+                    prev_p_is_zero = false;
                 }
                 tree_last_p_is_zero = prev_p_is_zero;
             } else {
@@ -1507,8 +1523,17 @@ struct CollectiveMainloopFwdSm90 {
                     }
                 };
                 auto tree_no_mask_fn = [](auto& tSrS, int n_block) { };
+                // Find boundary: scan from bottom, find first n_block that is NOT bm==2
+                auto find_nomask_end = [&](int m_blk, int n_min, int n_max) -> int {
+                    for (int n = n_min; n < n_max; ++n) {
+                        if (params.block_mask[m_blk * params.num_k_blocks + n] != 2) return n;
+                    }
+                    return n_max;
+                };
+                int const nomask_end = find_nomask_end(m_block, n_block_min, n_block + 1);
+                // Phase 1: masked/boundary blocks (near causal diagonal)
                 #pragma unroll 1
-                for (; n_block >= n_block_min; --n_block) {
+                for (; n_block >= nomask_end; --n_block) {
                     uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
                     if (bm == 0) {
                         fwd_step_tree_skip_nonoverlap(n_block);
@@ -1517,6 +1542,11 @@ struct CollectiveMainloopFwdSm90 {
                     } else {  // bm == 1 or 3
                         fwd_step(n_block, tree_any_mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
                     }
+                }
+                // Phase 2: contiguous no-mask blocks (single fwd_step instantiation)
+                #pragma unroll 1
+                for (; n_block >= n_block_min; --n_block) {
+                    fwd_step(n_block, tree_no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::false_type{} /*check_inf*/);
                 }
             } else {
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
