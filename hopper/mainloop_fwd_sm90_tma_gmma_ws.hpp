@@ -31,7 +31,7 @@ using namespace cute;
 
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool Is_tree_=false, int kMaxDepth_=8>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -53,6 +53,8 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool PackGQA = PackGQA_;
     static constexpr bool Split = Split_;
     static constexpr bool V_colmajor = V_colmajor_;
+    static constexpr bool Is_tree = Is_tree_;
+    static constexpr int kMaxDepth = kMaxDepth_;
     static constexpr bool Transpose_V = Is_FP8 && !V_colmajor;
     static constexpr bool Use_TMA_Q = !PackGQA;
     static constexpr bool Use_TMA_KV = !PagedKVNonTMA;
@@ -630,18 +632,13 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
+            params.qhead_per_khead_divmod, Is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || Is_tree) {
             if (n_block_max <= n_block_min) {
                 scheduler_prefetch();
                 return;
             }
-        }
-        // Tree mask may also produce empty ranges
-        if (params.is_tree && n_block_max <= n_block_min) {
-            scheduler_prefetch();
-            return;
         }
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
@@ -775,17 +772,21 @@ struct CollectiveMainloopFwdSm90 {
 
         // Tree mask: check if a K/V block should be skipped (block_mask == 0)
         auto tree_skip_block = [&] (int const n_block) -> bool {
-            return params.is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
+            if constexpr (Is_tree) {
+                return params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
+            } else {
+                return false;
+            }
         };
 
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
             // Tree mask: skip TMA load for invisible blocks, manually complete transaction
-            if (tree_skip_block(n_block)) {
+            if constexpr (Is_tree) { if (tree_skip_block(n_block)) {
                 cutlass::arch::ClusterTransactionBarrier::complete_transaction(
                     pipeline_k.producer_get_barrier(smem_pipe_write), 0 /*dst_cta_id*/, TmaTransactionBytesK);
                 return;
-            }
+            } }
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_K_TMA();
                 copy(params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -801,19 +802,14 @@ struct CollectiveMainloopFwdSm90 {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
             // Tree mask: skip V TMA load for invisible blocks (bm==0).
-            // V[n] is only read in PV GEMM paired with P[n]. When bm[n]==0, P[n]=0 and
-            // PV GEMM is skipped via prev_p_is_zero. Stale smem is never read.
-            if (tree_skip_block(n_block)) {
-                // Must call get_indices_for_V_TMA() to advance paged_kv_manager's prev state
-                // even though we skip the actual TMA load. Without this, IntraWGOverlap
-                // (KV_Same_Iter=false) would return stale indices for the next V load.
+            if constexpr (Is_tree) { if (tree_skip_block(n_block)) {
                 if constexpr (!PagedKVNonTMA) {
                     paged_kv_manager.get_indices_for_V_TMA();
                 }
                 cutlass::arch::ClusterTransactionBarrier::complete_transaction(
                     pipeline_v_load.producer_get_barrier(smem_pipe_write), 0 /*dst_cta_id*/, TmaTransactionBytesV);
                 return;
-            }
+            } }
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -1029,12 +1025,11 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
+            params.qhead_per_khead_divmod, Is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || Is_tree) {
             if (n_block_max <= n_block_min) { return false; }
         }
-        if (params.is_tree && n_block_max <= n_block_min) { return false; }
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -1117,14 +1112,20 @@ struct CollectiveMainloopFwdSm90 {
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
         );
 
-        // Tree mask: constructed only when Is_tree, otherwise unused
-        [[maybe_unused]] flash::TreeMask<kBlockM, kBlockN, PackGQA, TiledMmaQK> tree_mask(
-            thread_idx, seqlen_k,
-            params.node_ranges, params.node_num_ranges,
-            params.token_to_node, params.block_mask,
-            params.max_depth, params.num_k_blocks,
-            params.qhead_per_khead_divmod
-        );
+        // Tree mask: constructed only when Is_tree
+        [[maybe_unused]] auto tree_mask = [&]() {
+            if constexpr (Is_tree) {
+                return flash::TreeMask<kBlockM, kBlockN, PackGQA, TiledMmaQK, false, kMaxDepth>(
+                    thread_idx, seqlen_k,
+                    params.node_ranges, params.node_num_ranges,
+                    params.token_to_node, params.block_mask,
+                    params.max_depth, params.num_k_blocks,
+                    params.qhead_per_khead_divmod
+                );
+            } else {
+                return 0;  // placeholder, never used
+            }
+        }();
 
         float softcap_val = params.softcap_val;
         if constexpr (Has_softcap && Is_FP8) {
@@ -1209,7 +1210,7 @@ struct CollectiveMainloopFwdSm90 {
                 flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
             }
             scoremod_premask_fn(tSrS);
-            if (params.is_tree) {
+            if constexpr (Is_tree) {
                 // Dispatch first block based on block_mask value:
                 // bm==1: full tree mask, bm==3: causal-only mask, bm==2: no mask
                 uint8_t bm_first = tree_mask.get_block_mask_value(m_block, n_block);
@@ -1288,7 +1289,7 @@ struct CollectiveMainloopFwdSm90 {
             // Track whether last P was zero for the final PV GEMM after the loop.
             // When true, V TMA was skipped and PV must not read garbage smem.
             bool tree_last_p_is_zero = false;
-            if (params.is_tree) {
+            if constexpr (Is_tree) {
                 // Tree mask path: per-block dispatch based on block_mask value
                 // bm==0: skip, bm==1: full tree mask, bm==2: no mask, bm==3: causal-only mask
                 // Combine bm==1 and bm==3 into one lambda to reduce code size (2 fwd_step instantiations, not 3).
@@ -1461,7 +1462,7 @@ struct CollectiveMainloopFwdSm90 {
                 pipeline_v.consumer_release(smem_pipe_read);  // release V
             };
 
-            if (params.is_tree) {
+            if constexpr (Is_tree) {
                 // Tree mask: first iteration dispatch
                 uint8_t bm_first_no = tree_mask.get_block_mask_value(m_block, n_block);
                 auto tree_first_mask_fn = [&](auto& tSrS, int n_block) {
@@ -1586,12 +1587,11 @@ struct CollectiveMainloopFwdSm90 {
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod, params.is_tree ? params.q_block_n_range : nullptr);
+            params.qhead_per_khead_divmod, Is_tree ? params.q_block_n_range : nullptr);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || Is_tree) {
             if (n_block_max <= n_block_min) { return false; }
         }
-        if (params.is_tree && n_block_max <= n_block_min) { return false; }
 
         Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVtMma{});
         Tensor sP = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutP{});

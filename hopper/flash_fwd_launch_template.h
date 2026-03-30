@@ -54,7 +54,13 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ClusterShape = cute::Shape<Int<ClusterM>, _1, _1>;
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
-        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor>,
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, /*Is_tree_=*/false>,
+        flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
+    >;
+    // Tree attention: separate mainloop with Is_tree=true so non-tree kernels have zero tree code overhead
+    using CollectiveMainloopTree = std::conditional_t<
+        Arch >= 90,
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, /*Is_tree_=*/true, /*kMaxDepth_=*/8>,
         flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
     >;
     using CollectiveEpilogue = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
@@ -81,11 +87,15 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
-    // Tree attention: force SingleTileScheduler to avoid persistent scheduler sync issues
-    using AttnKernelSingleTile = std::conditional_t<
+    // Tree attention: currently uses SingleTileScheduler.
+    // TODO: Enable DynamicPersistentTileScheduler for tree (need to ensure q_block_n_range
+    // metadata is compatible with packed Q dimensions and scheduler's tile assignment).
+    using SchedulerTree = SchedulerSingleTile;
+    using CollectiveEpilogueTree = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloopTree::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
+    using AttnKernelTree = std::conditional_t<
         Arch >= 90,
-        flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>,
-        flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>
+        flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloopTree, CollectiveEpilogueTree, SchedulerTree>>,
+        flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloopTree, CollectiveEpilogueTree, SchedulerSingleTile>>
     >;
 
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -180,12 +190,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
 
-    // Kernel launch helper, parameterized by kernel type to support scheduler dispatch
-    auto launch_kernel = [&](auto kernel_type_tag) {
+    // Helper to do the actual CUDA launch given pre-built kernel params
+    auto do_launch = [&](auto kernel_params, auto kernel_type_tag) {
         using Kernel = typename decltype(kernel_type_tag)::type;
-        typename Kernel::Params kernel_params = Kernel::to_underlying_arguments({
-            mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-        });
         dim3 grid_dims = Kernel::get_grid_shape(kernel_params);
         dim3 block_dims = Kernel::get_block_shape();
         int smem_size = Kernel::SharedStorageSize;
@@ -207,11 +214,57 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         }
     };
 
-    // Tree attention: force SingleTileScheduler to avoid persistent scheduler sync issues
-    if (params.is_tree && UsePersistentScheduler) {
-        launch_kernel(KernelTag<AttnKernelSingleTile>{});
+    // Tree attention: use separate kernel with Is_tree mainloop, construct separate args
+    if (params.is_tree) {
+        typename CollectiveMainloopTree::Arguments mainloop_args_tree {
+            static_cast<Element const*>(params.q_ptr),
+            {seqlen_q, params.d, params.h, batch_q},
+            {params.q_row_stride, _1{}, params.q_head_stride, !is_varlen_q ? params.q_batch_stride : 0},
+            static_cast<Element*>(params.k_ptr),
+            {!params.page_table ? (!is_varlen_k ? params.seqlen_k : params.total_k) : params.page_size,
+             params.d, params.h_k, !params.page_table ? batch_k : params.num_pages},
+            {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0},
+            static_cast<Element*>(params.v_ptr),
+            params.dv,
+            v_strides,
+            static_cast<Element const*>(params.knew_ptr),
+            {!is_varlen_k_new ? params.seqlen_knew : params.total_knew, params.d, params.h_k, !is_varlen_k_new ? params.b : 1},
+            {params.knew_row_stride, _1{}, params.knew_head_stride, !is_varlen_k_new ? params.knew_batch_stride : 0},
+            static_cast<Element const*>(params.vnew_ptr),
+            {params.vnew_row_stride, _1{}, params.vnew_head_stride, !is_varlen_k_new ? params.vnew_batch_stride : 0},
+            static_cast<Element const*>(params.qv_ptr),
+            {params.qv_row_stride, _1{}, params.qv_head_stride, !is_varlen_q ? params.qv_batch_stride : 0},
+            static_cast<Element const*>(params.rotary_cos_ptr),
+            {params.seqlen_k, params.rotary_dim / 2},
+            {params.rotary_dim / 2, _1{}},
+            static_cast<Element const*>(params.rotary_sin_ptr),
+            {params.rotary_dim / 2, _1{}},
+            params.is_rotary_interleaved,
+            params.page_table,
+            {params.kv_batch_idx ? params.b_k : params.b, !params.page_table ? 0 : params.seqlen_k / params.page_size},
+            {params.page_table_batch_stride, _1{}},
+            params.scale_softmax,
+            params.q_descale_ptr, params.k_descale_ptr, params.v_descale_ptr,
+            {params.q_descale_batch_stride, params.q_descale_head_stride},
+            {params.k_descale_batch_stride, params.k_descale_head_stride},
+            {params.v_descale_batch_stride, params.v_descale_head_stride},
+            params.window_size_left, params.window_size_right, params.attention_chunk,
+            params.softcap,
+            params.num_splits,
+            params.kv_batch_idx,
+            params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
+            params.seqused_q, params.seqused_k,
+            params.leftpad_k, params.seqlens_rotary,
+            params.node_ranges, params.node_num_ranges, params.token_to_node,
+            reinterpret_cast<uint8_t const*>(params.block_mask), params.q_block_n_range,
+            params.max_depth, params.num_k_blocks, params.is_tree
+        };
+        // Epilogue args are the same type (epilogue doesn't depend on Is_tree)
+        auto kp = AttnKernelTree::to_underlying_arguments({mainloop_args_tree, epilogue_args, {device, params.num_sm}, scheduler_args});
+        do_launch(kp, KernelTag<AttnKernelTree>{});
     } else {
-        launch_kernel(KernelTag<AttnKernel>{});
+        auto kp = AttnKernel::to_underlying_arguments({mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});
+        do_launch(kp, KernelTag<AttnKernel>{});
     }
 }
 
@@ -231,7 +284,7 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
                     static constexpr bool HasQv = HasQV_ && Arch == 90 && !Is_FP8 && kHeadDim == 64 && kHeadDimV >= 256;
                     APPENDKV_SWITCH(params.knew_ptr, AppendKV, [&] {
                         // Only use Cluster if number of tiles along seqlen_q is even and not varlen
-                        CLUSTER_SWITCH(!params.is_tree && cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
+                        CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
                             run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
                         });

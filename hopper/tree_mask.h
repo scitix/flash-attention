@@ -13,20 +13,18 @@ namespace flash {
 
 using namespace cute;
 
-// Maximum supported tree depth (number of visible intervals per node).
-// Agentic scenarios typically have depth < 20; 32 provides headroom.
-static constexpr int kMaxTreeDepth = 32;
-
 // Per-thread register cache of the visible intervals for one node.
+template <int kMaxDepth>
 struct NodeRanges {
     int num_ranges;
-    int2 ranges[kMaxTreeDepth];  // (start, end) pairs
+    int2 ranges[kMaxDepth];  // (start, end) pairs
 };
 
-template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB_ = false>
+template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB_ = false, int kMaxDepth_ = 8>
 struct TreeMask {
 
     static constexpr bool SwapAB = SwapAB_;
+    static constexpr int kMaxDepth = kMaxDepth_;
 
     int const thread_idx;
     int const seqlen;  // flattened sequence length
@@ -41,7 +39,7 @@ struct TreeMask {
     cutlass::FastDivmod const qhead_per_khead_divmod;
 
     // Register-cached ranges for the current node
-    NodeRanges cached_ranges;
+    NodeRanges<kMaxDepth> cached_ranges;
     int cached_node_id;
 
     CUTLASS_DEVICE
@@ -79,15 +77,9 @@ struct TreeMask {
         cached_ranges.num_ranges = node_num_ranges_ptr[node_id];
         // node_ranges layout: [N, max_depth, 2], row-major
         int const base = node_id * max_depth * 2;
-        #pragma unroll
-        for (int r = 0; r < kMaxTreeDepth; ++r) {
-            if (r < cached_ranges.num_ranges) {
-                cached_ranges.ranges[r].x = node_ranges_ptr[base + r * 2];
-                cached_ranges.ranges[r].y = node_ranges_ptr[base + r * 2 + 1];
-            } else {
-                cached_ranges.ranges[r].x = 0;
-                cached_ranges.ranges[r].y = 0;
-            }
+        for (int r = 0; r < cached_ranges.num_ranges && r < kMaxDepth; ++r) {
+            cached_ranges.ranges[r].x = node_ranges_ptr[base + r * 2];
+            cached_ranges.ranges[r].y = node_ranges_ptr[base + r * 2 + 1];
         }
     }
 
@@ -97,9 +89,7 @@ struct TreeMask {
     // then fall back to a regular loop for deeper trees.
     CUTLASS_DEVICE
     bool is_visible(int k_pos) const {
-        #pragma unroll
-        for (int r = 0; r < kMaxTreeDepth; ++r) {
-            if (r >= cached_ranges.num_ranges) break;
+        for (int r = 0; r < cached_ranges.num_ranges && r < kMaxDepth; ++r) {
             if (k_pos < cached_ranges.ranges[r].x) return false;  // sorted: no later range can match
             if (k_pos < cached_ranges.ranges[r].y) return true;   // k_pos >= start && k_pos < end
         }

@@ -32,7 +32,7 @@ template <int Stages, int Stages_dO, int Stages_dS, class ClusterShape_, class T
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-        bool Mma_dP_is_RS=false>
+        bool Mma_dP_is_RS=false, bool Is_tree_=false, int kMaxDepth_=8>
 struct CollectiveMainloopBwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -50,6 +50,8 @@ struct CollectiveMainloopBwdSm90 {
     static constexpr bool Is_local = Is_local_;
     static constexpr bool Has_softcap = Has_softcap_;
     static constexpr bool Varlen = Varlen_;
+    static constexpr bool Is_tree = Is_tree_;
+    static constexpr int kMaxDepth = kMaxDepth_;
 
     static constexpr bool SdP_swapAB = SdP_swapAB_;
     static constexpr bool dKV_swapAB = dKV_swapAB_;
@@ -460,7 +462,7 @@ struct CollectiveMainloopBwdSm90 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
         int m_block_min, m_block_max;
-        if (params.is_tree) {
+        if constexpr (Is_tree) {
             m_block_min = params.n_block_m_range[n_block * 2];
             m_block_max = params.n_block_m_range[n_block * 2 + 1];
         } else {
@@ -471,7 +473,7 @@ struct CollectiveMainloopBwdSm90 {
             m_block_max = m_max;
         }
         // It's possible to have m_block_max <= m_block_min. Loading Q, K can cause illegal memory access.
-        if (Is_causal || Is_local || Varlen || params.is_tree) {
+        if constexpr (Is_causal || Is_local || Varlen || Is_tree) {
             if (m_block_max <= m_block_min) {
                 scheduler_prefetch();
                 return;
@@ -636,7 +638,7 @@ struct CollectiveMainloopBwdSm90 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
         int m_block_min, m_block_max;
-        if (params.is_tree) {
+        if constexpr (Is_tree) {
             m_block_min = params.n_block_m_range[n_block * 2];
             m_block_max = params.n_block_m_range[n_block * 2 + 1];
         } else {
@@ -648,7 +650,7 @@ struct CollectiveMainloopBwdSm90 {
         }
         // It's possible to have m_block_max <= m_block_min. Exit early
         // Though if local and deterministic, still need to increment dq semaphore
-        if ((Is_causal || Is_local || Varlen || params.is_tree) && !(Is_local && Deterministic)) {
+        if constexpr ((Is_causal || Is_local || Varlen || Is_tree) && !(Is_local && Deterministic)) {
             if (m_block_max <= m_block_min) { return; }
         }
 
@@ -681,7 +683,7 @@ struct CollectiveMainloopBwdSm90 {
                 }
             }
             // Tree attention: skip TMA for invisible blocks (bm==0)
-            bool const tree_skip = params.is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
+            bool const tree_skip = Is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
             if (tree_skip) {
                 // Consumer skipped compute — just handshake barriers without TMA
                 #pragma unroll
@@ -755,7 +757,7 @@ struct CollectiveMainloopBwdSm90 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
         int m_block_min, m_block_max;
-        if (params.is_tree) {
+        if constexpr (Is_tree) {
             m_block_min = params.n_block_m_range[n_block * 2];
             m_block_max = params.n_block_m_range[n_block * 2 + 1];
         } else {
@@ -766,7 +768,7 @@ struct CollectiveMainloopBwdSm90 {
             m_block_max = m_max;
         }
         // It's possible to have m_block_max <= m_block_min. Exit early
-        if (Is_causal || Is_local || Varlen || params.is_tree) {
+        if constexpr (Is_causal || Is_local || Varlen || Is_tree) {
             if (m_block_max <= m_block_min) { return false; }
         }
 
@@ -874,13 +876,19 @@ struct CollectiveMainloopBwdSm90 {
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
         );
 
-        // Tree mask (only used when params.is_tree)
-        [[maybe_unused]] flash::TreeMask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB> tree_mask(
-            thread_idx, seqlen_q,
-            params.node_ranges, params.node_num_ranges,
-            params.token_to_node, params.block_mask,
-            params.max_depth, params.num_k_blocks,
-            cutlass::FastDivmod(1) /*qhead_per_khead_divmod: backward doesn't use PackGQA*/);
+        // Tree mask: constructed only when Is_tree
+        [[maybe_unused]] auto tree_mask = [&]() {
+            if constexpr (Is_tree) {
+                return flash::TreeMask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB, kMaxDepth>(
+                    thread_idx, seqlen_q,
+                    params.node_ranges, params.node_num_ranges,
+                    params.token_to_node, params.block_mask,
+                    params.max_depth, params.num_k_blocks,
+                    cutlass::FastDivmod(1));
+            } else {
+                return 0;
+            }
+        }();
 
         int m_block = m_block_min;
 
@@ -1072,7 +1080,7 @@ struct CollectiveMainloopBwdSm90 {
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
 
-        if (params.is_tree) {
+        if constexpr (Is_tree) {
             // Tree mask: 3-way dispatch based on block_mask value
             // Merge bm==1 (full tree mask) and bm==3 (causal-only) into one lambda
             // to reduce bwd_step instantiations (2 instead of 3), lowering icache pressure.
