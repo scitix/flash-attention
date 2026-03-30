@@ -90,16 +90,20 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
     >;
-    // Tree attention: separate mainloop with Is_tree=true
-    using CollectiveMainloopTree = std::conditional_t<
-        Arch >= 90,
-        flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm90,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, /*Is_tree_=*/true, /*kMaxDepth_=*/8>,
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm80,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
-    >;
+    // Tree attention: separate mainloop specialized by kMaxDepth (2,4,8,16)
+    #define FLASH_BWD_TREE_MAINLOOP(kMD) \
+        std::conditional_t<Arch >= 90, \
+            flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm90, \
+                Is_causal, Is_local, Has_softcap, Varlen, Deterministic, \
+                SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, true, kMD>, \
+            flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm80, \
+                Is_causal, Is_local, Has_softcap, Varlen, Deterministic, \
+                SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>>
+    using CollectiveMainloopTree2  = FLASH_BWD_TREE_MAINLOOP(2);
+    using CollectiveMainloopTree4  = FLASH_BWD_TREE_MAINLOOP(4);
+    using CollectiveMainloopTree8  = FLASH_BWD_TREE_MAINLOOP(8);
+    using CollectiveMainloopTree16 = FLASH_BWD_TREE_MAINLOOP(16);
+    #undef FLASH_BWD_TREE_MAINLOOP
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
@@ -115,17 +119,19 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
-    // Tree attention: separate kernel with Is_tree mainloop
-    using CollectiveEpilogueTree = std::conditional_t<
-        !GQA,
-        flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloopTree::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
-        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloopTree::NumMmaThreads, Varlen, Deterministic>
-    >;
-    using AttnKernelTree = std::conditional_t<
-        Arch >= 90,
-        flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloopTree, CollectiveEpilogueTree, Scheduler>>,
-        flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloopTree, CollectiveEpilogueTree, Scheduler>>
-    >;
+    // Tree attention: kernel types for each kMaxDepth specialization
+    #define FLASH_BWD_TREE_KERNEL(kMD, suffix) \
+        using CollectiveEpilogueTree##suffix = std::conditional_t<!GQA, \
+            flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloopTree##suffix::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>, \
+            flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloopTree##suffix::NumMmaThreads, Varlen, Deterministic>>; \
+        using AttnKernelTree##suffix = std::conditional_t<Arch >= 90, \
+            flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, Scheduler>>, \
+            flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, Scheduler>>>;
+    FLASH_BWD_TREE_KERNEL(2,  2)
+    FLASH_BWD_TREE_KERNEL(4,  4)
+    FLASH_BWD_TREE_KERNEL(8,  8)
+    FLASH_BWD_TREE_KERNEL(16, 16)
+    #undef FLASH_BWD_TREE_KERNEL
 
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
@@ -236,62 +242,75 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
     };
 
     if (params.is_tree) {
-        // Tree: construct args with tree mainloop type
-        typename CollectiveMainloopTree::Arguments ml_args_tree {
-            static_cast<Element const*>(params.q_ptr),
-            {seqlen_q, params.d, params.h, batch_q},
-            {params.q_row_stride, _1{}, params.q_head_stride, !is_varlen_q ? params.q_batch_stride : 0},
-            static_cast<Element const*>(params.k_ptr),
-            {seqlen_k, params.d, params.h_k, batch_k},
-            {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0},
-            static_cast<Element const*>(params.v_ptr),
-            {seqlen_k, params.dv, params.h_k, batch_k},
-            {params.v_row_stride, _1{}, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0},
-            static_cast<Element const*>(params.do_ptr),
-            {seqlen_q, params.dv, params.h, batch_q},
-            {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},
-            static_cast<ElementAccum*>(params.dq_accum_ptr),
-            {seqlen_q_rounded * params.d_rounded, params.h, batch_q},
-            {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0},
-            static_cast<float*>(params.softmax_lse_log2_ptr),
-            {seqlen_q_rounded, params.h, batch_q},
-            {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},
-            static_cast<float*>(params.dsoftmax_sum),
-            {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},
-            params.scale_softmax,
-            params.window_size_left, params.window_size_right, 0,
-            params.softcap,
-            params.b,
-            params.dq_semaphore,
-            params.cu_seqlens_q, params.cu_seqlens_k,
-            params.seqused_q, params.seqused_k,
-            params.node_ranges, params.node_num_ranges, params.token_to_node,
-            params.block_mask, params.n_block_m_range,
-            params.max_depth, params.num_k_blocks, params.num_m_blocks, params.is_tree
-        };
-        typename CollectiveEpilogueTree::Arguments ep_args_tree {
-            static_cast<typename CollectiveEpilogueTree::Element*>(!GQA ? params.dk_ptr : params.dk_accum_ptr),
-            [&] {
-                if constexpr (!GQA) { return typename CollectiveEpilogueTree::ShapedKV {seqlen_k, params.d, params.h, batch_k}; }
-                else { return typename CollectiveEpilogueTree::ShapedKV {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k}; }
-            }(),
-            [&] {
-                if constexpr (!GQA) { return typename CollectiveEpilogueTree::StridedKV {params.dk_row_stride, _1{}, params.dk_head_stride, !is_varlen_k ? params.dk_batch_stride : 0}; }
-                else { return typename CollectiveEpilogueTree::StridedKV {_1{}, params.d_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.d_rounded * params.seqlen_k_rounded : 0}; }
-            }(),
-            static_cast<typename CollectiveEpilogueTree::Element*>(!GQA ? params.dv_ptr : params.dv_accum_ptr),
-            [&] {
-                if constexpr (!GQA) { return typename CollectiveEpilogueTree::ShapedKV {seqlen_k, params.dv, params.h, batch_k}; }
-                else { return typename CollectiveEpilogueTree::ShapedKV {seqlen_k_rounded * params.dv_rounded, params.h_k, batch_k}; }
-            }(),
-            [&] {
-                if constexpr (!GQA) { return typename CollectiveEpilogueTree::StridedKV {params.dv_row_stride, _1{}, params.dv_head_stride, !is_varlen_k ? params.dv_batch_stride : 0}; }
-                else { return typename CollectiveEpilogueTree::StridedKV {_1{}, params.dv_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.dv_rounded * params.seqlen_k_rounded : 0}; }
-            }(),
-            params.b, params.h, params.dk_semaphore, params.dv_semaphore, params.cu_seqlens_k, params.seqused_k,
-        };
-        auto kp = AttnKernelTree::to_underlying_arguments({ml_args_tree, ep_args_tree, {device, params.num_sm}, scheduler_args});
-        do_launch_bwd(kp, KernelTagBwd<AttnKernelTree>{});
+        #define FLASH_BWD_LAUNCH_TREE(TreeMainloop, TreeEpilogue, TreeKernel) \
+        { \
+            typename TreeMainloop::Arguments ml_args_tree { \
+                static_cast<Element const*>(params.q_ptr), \
+                {seqlen_q, params.d, params.h, batch_q}, \
+                {params.q_row_stride, _1{}, params.q_head_stride, !is_varlen_q ? params.q_batch_stride : 0}, \
+                static_cast<Element const*>(params.k_ptr), \
+                {seqlen_k, params.d, params.h_k, batch_k}, \
+                {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0}, \
+                static_cast<Element const*>(params.v_ptr), \
+                {seqlen_k, params.dv, params.h_k, batch_k}, \
+                {params.v_row_stride, _1{}, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0}, \
+                static_cast<Element const*>(params.do_ptr), \
+                {seqlen_q, params.dv, params.h, batch_q}, \
+                {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0}, \
+                static_cast<ElementAccum*>(params.dq_accum_ptr), \
+                {seqlen_q_rounded * params.d_rounded, params.h, batch_q}, \
+                {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, \
+                static_cast<float*>(params.softmax_lse_log2_ptr), \
+                {seqlen_q_rounded, params.h, batch_q}, \
+                {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0}, \
+                static_cast<float*>(params.dsoftmax_sum), \
+                {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0}, \
+                params.scale_softmax, \
+                params.window_size_left, params.window_size_right, 0, \
+                params.softcap, \
+                params.b, \
+                params.dq_semaphore, \
+                params.cu_seqlens_q, params.cu_seqlens_k, \
+                params.seqused_q, params.seqused_k, \
+                params.node_ranges, params.node_num_ranges, params.token_to_node, \
+                params.block_mask, params.n_block_m_range, \
+                params.max_depth, params.num_k_blocks, params.num_m_blocks, params.is_tree \
+            }; \
+            typename TreeEpilogue::Arguments ep_args_tree { \
+                static_cast<typename TreeEpilogue::Element*>(!GQA ? params.dk_ptr : params.dk_accum_ptr), \
+                [&] { \
+                    if constexpr (!GQA) { return typename TreeEpilogue::ShapedKV {seqlen_k, params.d, params.h, batch_k}; } \
+                    else { return typename TreeEpilogue::ShapedKV {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k}; } \
+                }(), \
+                [&] { \
+                    if constexpr (!GQA) { return typename TreeEpilogue::StridedKV {params.dk_row_stride, _1{}, params.dk_head_stride, !is_varlen_k ? params.dk_batch_stride : 0}; } \
+                    else { return typename TreeEpilogue::StridedKV {_1{}, params.d_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.d_rounded * params.seqlen_k_rounded : 0}; } \
+                }(), \
+                static_cast<typename TreeEpilogue::Element*>(!GQA ? params.dv_ptr : params.dv_accum_ptr), \
+                [&] { \
+                    if constexpr (!GQA) { return typename TreeEpilogue::ShapedKV {seqlen_k, params.dv, params.h, batch_k}; } \
+                    else { return typename TreeEpilogue::ShapedKV {seqlen_k_rounded * params.dv_rounded, params.h_k, batch_k}; } \
+                }(), \
+                [&] { \
+                    if constexpr (!GQA) { return typename TreeEpilogue::StridedKV {params.dv_row_stride, _1{}, params.dv_head_stride, !is_varlen_k ? params.dv_batch_stride : 0}; } \
+                    else { return typename TreeEpilogue::StridedKV {_1{}, params.dv_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.dv_rounded * params.seqlen_k_rounded : 0}; } \
+                }(), \
+                params.b, params.h, params.dk_semaphore, params.dv_semaphore, params.cu_seqlens_k, params.seqused_k, \
+            }; \
+            auto kp = TreeKernel::to_underlying_arguments({ml_args_tree, ep_args_tree, {device, params.num_sm}, scheduler_args}); \
+            do_launch_bwd(kp, KernelTagBwd<TreeKernel>{}); \
+        }
+        // Runtime dispatch: pick smallest kMaxDepth that covers actual max_depth
+        if (params.max_depth <= 2) {
+            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree2, CollectiveEpilogueTree2, AttnKernelTree2);
+        } else if (params.max_depth <= 4) {
+            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree4, CollectiveEpilogueTree4, AttnKernelTree4);
+        } else if (params.max_depth <= 8) {
+            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree8, CollectiveEpilogueTree8, AttnKernelTree8);
+        } else {
+            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree16, CollectiveEpilogueTree16, AttnKernelTree16);
+        }
+        #undef FLASH_BWD_LAUNCH_TREE
     } else {
         auto kp = AttnKernel::to_underlying_arguments({mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});
         do_launch_bwd(kp, KernelTagBwd<AttnKernel>{});
