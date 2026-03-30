@@ -234,4 +234,119 @@ struct TreeMask {
     }
 };
 
+// Backward tree mask: stateless, __noinline__ apply to avoid polluting caller registers.
+// Backward has 5 GEMMs — any tree state in registers causes catastrophic spill.
+// By making apply() __noinline__, tree mask variables live on a separate call frame,
+// keeping the hot path (92-98% no-mask iterations) at minimal register pressure.
+template <int kBlockM, int kBlockN, typename TiledMma, bool SwapAB_>
+struct TreeMaskBwdApply {
+    static constexpr bool SwapAB = SwapAB_;
+
+    // __noinline__ version: tree variables live on separate call frame,
+    // reducing register pressure in the caller's hot path.
+    template <typename Engine, typename Layout>
+    static __device__ __noinline__
+    void apply(Tensor<Engine, Layout> &tSrS,
+               int const thread_idx, int const seqlen,
+               int const * __restrict__ node_ranges_ptr,
+               int const * __restrict__ node_num_ranges_ptr,
+               int const * __restrict__ token_to_node_ptr,
+               int const max_depth,
+               int const m_block, int const n_block, uint8_t bm) {
+        apply_impl(tSrS, thread_idx, seqlen, node_ranges_ptr, node_num_ranges_ptr,
+                   token_to_node_ptr, max_depth, m_block, n_block, bm);
+    }
+
+    // Inline version: avoids function call overhead for short sequences.
+    template <typename Engine, typename Layout>
+    static __device__ __forceinline__
+    void apply_inline(Tensor<Engine, Layout> &tSrS,
+                      int const thread_idx, int const seqlen,
+                      int const * __restrict__ node_ranges_ptr,
+                      int const * __restrict__ node_num_ranges_ptr,
+                      int const * __restrict__ token_to_node_ptr,
+                      int const max_depth,
+                      int const m_block, int const n_block, uint8_t bm) {
+        apply_impl(tSrS, thread_idx, seqlen, node_ranges_ptr, node_num_ranges_ptr,
+                   token_to_node_ptr, max_depth, m_block, n_block, bm);
+    }
+
+private:
+    template <typename Engine, typename Layout>
+    static __device__
+    void apply_impl(Tensor<Engine, Layout> &tSrS,
+                    int const thread_idx, int const seqlen,
+                    int const * __restrict__ node_ranges_ptr,
+                    int const * __restrict__ node_num_ranges_ptr,
+                    int const * __restrict__ token_to_node_ptr,
+                    int const max_depth,
+                    int const m_block, int const n_block, uint8_t bm) {
+        static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
+        bool const causal_only = (bm == 3);
+
+        auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
+        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
+
+        Tensor cS = cute::make_identity_tensor(
+            Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
+        Tensor tScS = thread_mma.partition_C(cS);
+        Tensor tSrS_rowcol = make_tensor(
+            tSrS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(tSrS.layout()));
+        Tensor tScS_rowcol = make_tensor(
+            tScS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(tScS.layout()));
+        Tensor t0ScS = thread0_mma.partition_C(cS);
+        Tensor t0ScS_rowcol = make_tensor(
+            t0ScS.data(),
+            flash::convert_layout_acc_rowcol<SwapAB>(t0ScS.layout()));
+
+        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
+
+        // Same-node fast path
+        int const first_row = m_block * kBlockM;
+        int const last_row = min((m_block + 1) * kBlockM - 1, seqlen - 1);
+        int first_node = -1;
+        bool same_node = false;
+        if (!causal_only && first_row < seqlen) {
+            first_node = token_to_node_ptr[first_row];
+            same_node = (first_node == token_to_node_ptr[last_row]);
+        }
+
+        #pragma unroll
+        for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
+            int const row_packed = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            int const row_global = row_packed;
+            if (row_global >= seqlen) {
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+                continue;
+            }
+            int const node_id = causal_only ? -1 : (same_node ? first_node : token_to_node_ptr[row_global]);
+            #pragma unroll
+            for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                int const col_global = int(get<Col>(t0ScS_rowcol(_0{}, n)))
+                                       + thread_col_offset
+                                       + n_block * kBlockN;
+                bool masked = col_global >= seqlen || col_global > row_global;
+                if (!masked && !causal_only) {
+                    int const num_ranges = node_num_ranges_ptr[node_id];
+                    int const base = node_id * max_depth * 2;
+                    bool visible = false;
+                    for (int r = 0; r < num_ranges; ++r) {
+                        if (col_global < node_ranges_ptr[base + r * 2]) break;
+                        if (col_global < node_ranges_ptr[base + r * 2 + 1]) { visible = true; break; }
+                    }
+                    masked = !visible;
+                }
+                if (masked) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+            }
+        }
+    }
+};
+
 } // namespace flash

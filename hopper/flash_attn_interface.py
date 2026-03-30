@@ -1417,8 +1417,28 @@ def precompute_tree_metadata(
     num_q_blocks_bwd = (S + kBlockM_bwd - 1) // kBlockM_bwd
     num_k_blocks_bwd = (S + kBlockN_bwd - 1) // kBlockN_bwd
     n_block_m_range = compute_n_block_m_range(block_mask_bwd, num_q_blocks_bwd, num_k_blocks_bwd)
+    # Precompute per-n_block contiguous no-mask (bm==2) range for backward.
+    # Packed after n_block_m_range as [num_n_blocks, 4] to pass via single tensor.
+    n_block_nomask_range = torch.empty_like(n_block_m_range)
+    for n in range(num_k_blocks_bwd):
+        m_min = n_block_m_range[n, 0].item()
+        m_max = n_block_m_range[n, 1].item()
+        nomask_start, nomask_end = m_max, m_max
+        for m in range(m_min, m_max):
+            if block_mask_bwd[m, n].item() == 2:
+                nomask_start = m
+                break
+        for m in range(m_max - 1, nomask_start - 1, -1):
+            if block_mask_bwd[m, n].item() == 2:
+                nomask_end = m + 1
+                break
+        n_block_nomask_range[n, 0] = nomask_start
+        n_block_nomask_range[n, 1] = nomask_end
+    # Pack [m_range (N,2), nomask_range (N,2)] along dim=0 → (2N, 2).
+    # C++ offsets pointer by N*2 ints to access the nomask_range half.
+    n_block_m_range_packed = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
     result["block_mask_bwd"] = block_mask_bwd.to(device)
-    result["n_block_m_range"] = n_block_m_range.to(device)
+    result["n_block_m_range"] = n_block_m_range_packed.to(device)
 
     return result
 
@@ -1730,6 +1750,24 @@ def flash_attn_tree_bwd_func(
         num_q_blocks = (S + kBlockM - 1) // kBlockM
         num_k_blocks = (S + kBlockN - 1) // kBlockN
         n_block_m_range = compute_n_block_m_range(block_mask_tensor, num_q_blocks, num_k_blocks)
+
+        # Compute and pack nomask range (same logic as in precompute_tree_metadata)
+        n_block_nomask_range = torch.empty_like(n_block_m_range)
+        for n in range(num_k_blocks):
+            m_min = n_block_m_range[n, 0].item()
+            m_max = n_block_m_range[n, 1].item()
+            nomask_start, nomask_end = m_max, m_max
+            for m in range(m_min, m_max):
+                if block_mask_tensor[m, n].item() == 2:
+                    nomask_start = m
+                    break
+            for m in range(m_max - 1, nomask_start - 1, -1):
+                if block_mask_tensor[m, n].item() == 2:
+                    nomask_end = m + 1
+                    break
+            n_block_nomask_range[n, 0] = nomask_start
+            n_block_nomask_range[n, 1] = nomask_end
+        n_block_m_range = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
 
         N = len(node_parent)
 

@@ -22,6 +22,13 @@ from flash_attn_interface import (
     precompute_tree_metadata,
 )
 
+# FA2 (pip-installed flash-attn package) for additional baseline
+try:
+    from flash_attn import flash_attn_varlen_func as flash_attn_varlen_func_fa2
+    HAS_FA2 = True
+except ImportError:
+    HAS_FA2 = False
+
 
 # ---------------------------------------------------------------------------
 # Topology generators
@@ -499,12 +506,33 @@ def _compute_varlen_baseline_fwd(S_varlen, num_branches, H, H_kv, D, dtype, warm
     return varlen_ms
 
 
+def _compute_fa2_baseline_fwd(S_varlen, num_branches, H, H_kv, D, dtype, warmup, iters):
+    """Compute FA2 (pip flash-attn) varlen forward baseline."""
+    if not HAS_FA2:
+        return None
+    device = torch.device("cuda")
+    per_seq = S_varlen // num_branches
+    total_tokens = per_seq * num_branches
+    q_flat = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
+    k_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    v_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    cu_seqlens = torch.arange(0, num_branches + 1, dtype=torch.int32, device=device) * per_seq
+    fa2_ms = timed(
+        lambda: flash_attn_varlen_func_fa2(
+            q_flat, k_flat, v_flat, cu_seqlens, cu_seqlens,
+            per_seq, per_seq, causal=True,
+        ),
+        warmup=warmup, iters=iters,
+    )
+    return fa2_ms
+
+
 def _compute_varlen_baseline_bwd(S_varlen, num_branches, H, H_kv, D, dtype, warmup, iters):
     """Compute varlen backward baseline: num_branches independent causal sequences."""
     device = torch.device("cuda")
     per_seq = S_varlen // num_branches
     total_tokens = per_seq * num_branches
-    q_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    q_flat = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
     k_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
     v_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
     cu_seqlens = torch.arange(0, num_branches + 1, dtype=torch.int32, device=device) * per_seq
@@ -520,7 +548,7 @@ def _compute_varlen_baseline_bwd(S_varlen, num_branches, H, H_kv, D, dtype, warm
         warmup=warmup, iters=iters,
     )
     # Forward+backward time
-    dout = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    dout = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
     def run_fwd_bwd():
         q_tmp = q_flat.detach().requires_grad_(True)
         k_tmp = k_flat.detach().requires_grad_(True)
@@ -535,28 +563,65 @@ def _compute_varlen_baseline_bwd(S_varlen, num_branches, H, H_kv, D, dtype, warm
     return max(varlen_fwd_bwd_ms - varlen_fwd_ms, 0.001)
 
 
+def _compute_fa2_baseline_bwd(S_varlen, num_branches, H, H_kv, D, dtype, warmup, iters):
+    """Compute FA2 (pip flash-attn) varlen backward baseline."""
+    if not HAS_FA2:
+        return None
+    device = torch.device("cuda")
+    per_seq = S_varlen // num_branches
+    total_tokens = per_seq * num_branches
+    q_flat = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
+    k_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    v_flat = torch.randn(total_tokens, H_kv, D, device=device, dtype=dtype)
+    cu_seqlens = torch.arange(0, num_branches + 1, dtype=torch.int32, device=device) * per_seq
+
+    varlen_fwd_ms = timed(
+        lambda: flash_attn_varlen_func_fa2(
+            q_flat.detach().requires_grad_(True),
+            k_flat.detach().requires_grad_(True),
+            v_flat.detach().requires_grad_(True),
+            cu_seqlens, cu_seqlens, per_seq, per_seq, causal=True,
+        ),
+        warmup=warmup, iters=iters,
+    )
+    dout = torch.randn(total_tokens, H, D, device=device, dtype=dtype)
+    def run_fwd_bwd():
+        q_tmp = q_flat.detach().requires_grad_(True)
+        k_tmp = k_flat.detach().requires_grad_(True)
+        v_tmp = v_flat.detach().requires_grad_(True)
+        res = flash_attn_varlen_func_fa2(
+            q_tmp, k_tmp, v_tmp, cu_seqlens, cu_seqlens,
+            per_seq, per_seq, causal=True,
+        )
+        out = res[0] if isinstance(res, tuple) else res
+        out.backward(dout)
+    varlen_fwd_bwd_ms = timed(run_fwd_bwd, warmup=warmup, iters=iters)
+    return max(varlen_fwd_bwd_ms - varlen_fwd_ms, 0.001)
+
+
 def run_grid_benchmark(args, dtype):
     """Parameterized grid benchmark over (S_varlen, compression, depth)."""
     num_branches = args.grid_branches
-    print(f"{'='*120}")
+    print(f"{'='*140}")
     print(f"Tree Attention Grid Benchmark — H={args.nheads}, H_kv={args.nheads_kv}, "
           f"D={args.headdim}, dtype={args.dtype}, branches={num_branches}")
     print(f"Dimensions: S_varlen={args.grid_seqlens}, compression={args.grid_compressions}, "
           f"depth={args.grid_depths}")
-    print(f"Baseline: flash_attn_varlen_func(causal=True) with {num_branches} independent "
-          f"sequences of S_varlen/{num_branches} each (fixed per S_varlen)")
-    print(f"{'='*120}")
+    print(f"Baselines: FA3 varlen (hopper) + FA2 varlen (pip flash-attn {'v' + str(HAS_FA2) if not HAS_FA2 else 'available'})")
+    print(f"  {num_branches} independent sequences of S_varlen/{num_branches} each, causal=True")
+    print(f"{'='*140}")
 
     # Forward
-    print(f"\n{'--- Forward ---':^120}")
+    print(f"\n{'--- Forward ---':^140}")
     print(f"{'S_varlen':>8} {'Comp%':>6} {'Depth':>6} {'Br':>4} {'S_tree':>7} {'Pfx%':>5} "
-          f"{'Tree(ms)':>10} {'Varlen(ms)':>11} {'Speedup':>8} "
+          f"{'Tree(ms)':>10} {'FA3(ms)':>10} {'FA2(ms)':>10} "
+          f"{'vs FA3':>8} {'vs FA2':>8} "
           f"{'Skip%':>6} {'Elem%':>6} {'Caus%':>6} {'Full%':>6}")
-    print("-" * 120)
+    print("-" * 140)
 
     for S_varlen in args.grid_seqlens:
-        # Compute varlen baseline ONCE per S_varlen
-        print(f"  [baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+        # Compute baselines ONCE per S_varlen
+        print(f"  [FA3 baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
               end="", flush=True)
         varlen_fwd_ms = _compute_varlen_baseline_fwd(
             S_varlen, num_branches,
@@ -564,6 +629,17 @@ def run_grid_benchmark(args, dtype):
             dtype=dtype, warmup=args.warmup, iters=args.iters,
         )
         print(f"{varlen_fwd_ms:.1f} ms")
+
+        fa2_fwd_ms = None
+        if HAS_FA2:
+            print(f"  [FA2 baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+                  end="", flush=True)
+            fa2_fwd_ms = _compute_fa2_baseline_fwd(
+                S_varlen, num_branches,
+                H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+                dtype=dtype, warmup=args.warmup, iters=args.iters,
+            )
+            print(f"{fa2_fwd_ms:.1f} ms")
 
         for comp in args.grid_compressions:
             for depth in args.grid_depths:
@@ -581,10 +657,16 @@ def run_grid_benchmark(args, dtype):
                         varlen_baseline_ms=varlen_fwd_ms,
                         S_varlen=S_varlen, num_branches=num_branches,
                     )
+                    vs_fa3 = varlen_fwd_ms / r['tree_ms'] if r['tree_ms'] > 0 else float('inf')
+                    vs_fa2_str = "N/A"
+                    if fa2_fwd_ms is not None:
+                        vs_fa2 = fa2_fwd_ms / r['tree_ms'] if r['tree_ms'] > 0 else float('inf')
+                        vs_fa2_str = f"{vs_fa2:.2f}x"
+                    fa2_str = f"{fa2_fwd_ms:.3f}" if fa2_fwd_ms is not None else "N/A"
                     print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
                           f"{S_tree:>7} {prefix_frac*100:>4.0f}% "
-                          f"{r['tree_ms']:>10.3f} {varlen_fwd_ms:>11.3f} "
-                          f"{r['speedup']:>7.2f}x "
+                          f"{r['tree_ms']:>10.3f} {varlen_fwd_ms:>10.3f} {fa2_str:>10} "
+                          f"{vs_fa3:>7.2f}x {vs_fa2_str:>8} "
                           f"{r['skip_pct']:>5.1f}% {r['elem_pct']:>5.1f}% "
                           f"{r['causal_pct']:>5.1f}% {r['full_pct']:>5.1f}%")
                 except Exception as e:
@@ -592,13 +674,14 @@ def run_grid_benchmark(args, dtype):
 
     # Backward
     if args.bwd:
-        print(f"\n{'--- Backward ---':^120}")
+        print(f"\n{'--- Backward ---':^140}")
         print(f"{'S_varlen':>8} {'Comp%':>6} {'Depth':>6} {'Br':>4} {'S_tree':>7} "
-              f"{'TreeBwd(ms)':>12} {'VarlenBwd(ms)':>14} {'Speedup':>8}")
-        print("-" * 120)
+              f"{'TreeBwd(ms)':>12} {'FA3Bwd(ms)':>12} {'FA2Bwd(ms)':>12} "
+              f"{'vs FA3':>8} {'vs FA2':>8}")
+        print("-" * 140)
 
         for S_varlen in args.grid_seqlens:
-            print(f"  [baseline bwd] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+            print(f"  [FA3 bwd baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
                   end="", flush=True)
             varlen_bwd_ms = _compute_varlen_baseline_bwd(
                 S_varlen, num_branches,
@@ -606,6 +689,17 @@ def run_grid_benchmark(args, dtype):
                 dtype=dtype, warmup=args.warmup, iters=args.iters,
             )
             print(f"{varlen_bwd_ms:.1f} ms")
+
+            fa2_bwd_ms = None
+            if HAS_FA2:
+                print(f"  [FA2 bwd baseline] {num_branches} seqs × {S_varlen//num_branches} tokens ... ",
+                      end="", flush=True)
+                fa2_bwd_ms = _compute_fa2_baseline_bwd(
+                    S_varlen, num_branches,
+                    H=args.nheads, H_kv=args.nheads_kv, D=args.headdim,
+                    dtype=dtype, warmup=args.warmup, iters=args.iters,
+                )
+                print(f"{fa2_bwd_ms:.1f} ms")
 
             for comp in args.grid_compressions:
                 for depth in args.grid_depths:
@@ -622,10 +716,17 @@ def run_grid_benchmark(args, dtype):
                             dtype=dtype, warmup=args.warmup, iters=args.iters,
                             varlen_bwd_baseline_ms=varlen_bwd_ms,
                         )
+                        vs_fa3 = varlen_bwd_ms / r['tree_bwd_ms'] if r['tree_bwd_ms'] > 0 else float('inf')
+                        vs_fa2_str = "N/A"
+                        fa2_str = "N/A"
+                        if fa2_bwd_ms is not None:
+                            vs_fa2 = fa2_bwd_ms / r['tree_bwd_ms'] if r['tree_bwd_ms'] > 0 else float('inf')
+                            vs_fa2_str = f"{vs_fa2:.2f}x"
+                            fa2_str = f"{fa2_bwd_ms:.3f}"
                         print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6} {branches:>4} "
                               f"{S_tree:>7} "
-                              f"{r['tree_bwd_ms']:>12.3f} {varlen_bwd_ms:>14.3f} "
-                              f"{r['bwd_speedup']:>7.2f}x")
+                              f"{r['tree_bwd_ms']:>12.3f} {varlen_bwd_ms:>12.3f} {fa2_str:>12} "
+                              f"{vs_fa3:>7.2f}x {vs_fa2_str:>8}")
                     except Exception as e:
                         print(f"{S_varlen:>8} {comp*100:>5.0f}% {depth:>6}  ERROR: {e}")
 

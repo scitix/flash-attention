@@ -181,6 +181,8 @@ struct Flash_fwd_params : public Qkv_params {
     int * __restrict__ q_block_n_range;
     // Per K-block Q-block range [min, max), shape: [num_k_blocks, 2] (for backward)
     int * __restrict__ n_block_m_range;
+    // Per K-block contiguous no-mask (bm==2) range [start, end), shape: [num_k_blocks, 2]
+    int * __restrict__ n_block_nomask_range;
     int max_depth;
     int num_nodes;
     int num_k_blocks;

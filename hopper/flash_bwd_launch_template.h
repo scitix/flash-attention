@@ -90,20 +90,19 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
     >;
-    // Tree attention: separate mainloop specialized by kMaxDepth (2,4,8,16)
-    #define FLASH_BWD_TREE_MAINLOOP(kMD) \
-        std::conditional_t<Arch >= 90, \
-            flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm90, \
-                Is_causal, Is_local, Has_softcap, Varlen, Deterministic, \
-                SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, true, kMD>, \
-            flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm80, \
-                Is_causal, Is_local, Has_softcap, Varlen, Deterministic, \
-                SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>>
-    using CollectiveMainloopTree2  = FLASH_BWD_TREE_MAINLOOP(2);
-    using CollectiveMainloopTree4  = FLASH_BWD_TREE_MAINLOOP(4);
-    using CollectiveMainloopTree8  = FLASH_BWD_TREE_MAINLOOP(8);
-    using CollectiveMainloopTree16 = FLASH_BWD_TREE_MAINLOOP(16);
-    #undef FLASH_BWD_TREE_MAINLOOP
+    // Tree backward: single variant with __noinline__ tree mask apply.
+    // Only 1 bwd_step instantiation (unified_mask_fn). The mask_fn is a runtime
+    // no-op for bm==2 (92-98% of iterations) and calls __noinline__ apply for bm==1/3.
+    static constexpr int kTreeBwdMaxDepth = 32;
+    using CollectiveMainloopTree = std::conditional_t<
+        Arch >= 90,
+        flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm90,
+            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, true, kTreeBwdMaxDepth>,
+        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, cutlass::arch::Sm80,
+            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+    >;
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
@@ -119,19 +118,12 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
-    // Tree attention: kernel types for each kMaxDepth specialization
-    #define FLASH_BWD_TREE_KERNEL(kMD, suffix) \
-        using CollectiveEpilogueTree##suffix = std::conditional_t<!GQA, \
-            flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloopTree##suffix::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>, \
-            flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloopTree##suffix::NumMmaThreads, Varlen, Deterministic>>; \
-        using AttnKernelTree##suffix = std::conditional_t<Arch >= 90, \
-            flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, Scheduler>>, \
-            flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, Scheduler>>>;
-    FLASH_BWD_TREE_KERNEL(2,  2)
-    FLASH_BWD_TREE_KERNEL(4,  4)
-    FLASH_BWD_TREE_KERNEL(8,  8)
-    FLASH_BWD_TREE_KERNEL(16, 16)
-    #undef FLASH_BWD_TREE_KERNEL
+    using CollectiveEpilogueTree = std::conditional_t<!GQA,
+        flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloopTree::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
+        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloopTree::NumMmaThreads, Varlen, Deterministic>>;
+    using AttnKernelTree = std::conditional_t<Arch >= 90,
+        flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloopTree, CollectiveEpilogueTree, Scheduler>>,
+        flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloopTree, CollectiveEpilogueTree, Scheduler>>>;
 
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
@@ -163,7 +155,7 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         params.seqused_q, params.seqused_k,
         // Tree mask fields
         params.node_ranges, params.node_num_ranges, params.token_to_node,
-        params.block_mask, params.n_block_m_range,
+        params.block_mask, params.n_block_m_range, params.n_block_nomask_range,
         params.max_depth, params.num_k_blocks, params.num_m_blocks, params.is_tree
     };
     // The case work with GQA is ugly but idk how to fix it.
@@ -273,7 +265,7 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
                 params.cu_seqlens_q, params.cu_seqlens_k, \
                 params.seqused_q, params.seqused_k, \
                 params.node_ranges, params.node_num_ranges, params.token_to_node, \
-                params.block_mask, params.n_block_m_range, \
+                params.block_mask, params.n_block_m_range, params.n_block_nomask_range, \
                 params.max_depth, params.num_k_blocks, params.num_m_blocks, params.is_tree \
             }; \
             typename TreeEpilogue::Arguments ep_args_tree { \
@@ -300,16 +292,7 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             auto kp = TreeKernel::to_underlying_arguments({ml_args_tree, ep_args_tree, {device, params.num_sm}, scheduler_args}); \
             do_launch_bwd(kp, KernelTagBwd<TreeKernel>{}); \
         }
-        // Runtime dispatch: pick smallest kMaxDepth that covers actual max_depth
-        if (params.max_depth <= 2) {
-            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree2, CollectiveEpilogueTree2, AttnKernelTree2);
-        } else if (params.max_depth <= 4) {
-            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree4, CollectiveEpilogueTree4, AttnKernelTree4);
-        } else if (params.max_depth <= 8) {
-            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree8, CollectiveEpilogueTree8, AttnKernelTree8);
-        } else {
-            FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree16, CollectiveEpilogueTree16, AttnKernelTree16);
-        }
+        FLASH_BWD_LAUNCH_TREE(CollectiveMainloopTree, CollectiveEpilogueTree, AttnKernelTree);
         #undef FLASH_BWD_LAUNCH_TREE
     } else {
         auto kp = AttnKernel::to_underlying_arguments({mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});

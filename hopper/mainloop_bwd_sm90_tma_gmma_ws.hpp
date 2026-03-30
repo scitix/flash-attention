@@ -329,6 +329,7 @@ struct CollectiveMainloopBwdSm90 {
         int const* const token_to_node = nullptr;
         uint8_t const* const block_mask = nullptr;
         int const* const n_block_m_range = nullptr;
+        int const* const n_block_nomask_range = nullptr;  // [num_n_blocks, 2]: contiguous bm==2 range per n_block
         int max_depth = 0;
         int num_k_blocks = 0;
         int num_m_blocks = 0;
@@ -369,6 +370,7 @@ struct CollectiveMainloopBwdSm90 {
         int const* const token_to_node = nullptr;
         uint8_t const* const block_mask = nullptr;
         int const* const n_block_m_range = nullptr;
+        int const* const n_block_nomask_range = nullptr;  // [num_n_blocks, 2]: contiguous bm==2 range per n_block
         int max_depth = 0;
         int num_k_blocks = 0;
         int num_m_blocks = 0;
@@ -431,7 +433,7 @@ struct CollectiveMainloopBwdSm90 {
                 args.num_batch, args.dq_semaphore,
                 args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 args.node_ranges, args.node_num_ranges, args.token_to_node,
-                args.block_mask, args.n_block_m_range,
+                args.block_mask, args.n_block_m_range, args.n_block_nomask_range,
                 args.max_depth, args.num_k_blocks, args.num_m_blocks, args.is_tree};
     }
 
@@ -672,44 +674,65 @@ struct CollectiveMainloopBwdSm90 {
         constexpr int kBlockM = get<0>(TileShape_MNK{});
         constexpr int kBlockN = get<1>(TileShape_MNK{});
         int n_block_global_max = cute::ceil_div(seqlen_info.seqlen_k, kBlockN);
-        #pragma unroll 2
-        for (; m_block < m_block_max; ++m_block) {
-            if constexpr (Deterministic) {
-                if constexpr(Is_causal) {
-                    int n_block_max_for_m_block = std::min(n_block_global_max, cute::ceil_div((m_block + 1) * kBlockM + seqlen_info.seqlen_k - seqlen_info.seqlen_q, kBlockN));
-                    Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block_max_for_m_block - 1 - n_block);
-                } else {
-                    Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block);
+        auto store_dq_block = [&](int m_block) {
+            #pragma unroll
+            for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
+                cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx);
+                if (lane_predicate) {
+                    SM90_BULK_REDUCE_ADD::copy(raw_pointer_cast(sdQ(_, warpgroup_idx).data()), raw_pointer_cast(gdQaccum(_, warpgroup_idx, m_block).data()), dQ_TMA_num_bytes, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST));
+                    tma_store_arrive();
                 }
             }
-            // Tree attention: skip TMA for invisible blocks (bm==0)
-            bool const tree_skip = Is_tree && params.block_mask[m_block * params.num_k_blocks + n_block] == 0;
-            if (tree_skip) {
-                // Consumer skipped compute — just handshake barriers without TMA
-                #pragma unroll
-                for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
-                    cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);
-                }
-                for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
-                    cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);
-                });
-            } else {
-                #pragma unroll
-                for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
-                    cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);  // sdQ full, to be written to gmem
-                    if (lane_predicate) {
-                        SM90_BULK_REDUCE_ADD::copy(raw_pointer_cast(sdQ(_, warpgroup_idx).data()), raw_pointer_cast(gdQaccum(_, warpgroup_idx, m_block).data()), dQ_TMA_num_bytes, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST));
-                        tma_store_arrive();
+            for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
+                if (lane_predicate) { tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>(); }
+                cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx);
+            });
+        };
+
+        auto skip_dq_block = [&]() {
+            #pragma unroll
+            for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
+                cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx);
+            }
+            for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
+                cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx);
+            });
+        };
+
+        if constexpr (Is_tree) {
+            // Three-phase store_dq: skip block_mask reads in the no-mask bulk.
+            int const m_nomask_start = params.n_block_nomask_range[n_block * 2];
+            int const m_nomask_end = params.n_block_nomask_range[n_block * 2 + 1];
+            // Phase 1: masked head
+            for (; m_block < m_nomask_start; ++m_block) {
+                if (params.block_mask[m_block * params.num_k_blocks + n_block] == 0) { skip_dq_block(); }
+                else { store_dq_block(m_block); }
+            }
+            // Phase 2: no-mask bulk (all bm==2) — no block_mask reads
+            #pragma unroll 2
+            for (; m_block < m_nomask_end; ++m_block) {
+                store_dq_block(m_block);
+            }
+            // Phase 3: masked tail
+            for (; m_block < m_block_max; ++m_block) {
+                if (params.block_mask[m_block * params.num_k_blocks + n_block] == 0) { skip_dq_block(); }
+                else { store_dq_block(m_block); }
+            }
+        } else {
+            #pragma unroll 2
+            for (; m_block < m_block_max; ++m_block) {
+                if constexpr (Deterministic) {
+                    if constexpr(Is_causal) {
+                        int n_block_max_for_m_block = std::min(n_block_global_max, cute::ceil_div((m_block + 1) * kBlockM + seqlen_info.seqlen_k - seqlen_info.seqlen_q, kBlockN));
+                        Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block_max_for_m_block - 1 - n_block);
+                    } else {
+                        Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block);
                     }
                 }
-                // Note, the for_each() function is required here to ensure `warpgroup_idx` is of type Int<x>.
-                for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
-                    if (lane_predicate) { tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>(); }
-                    cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
-                });
-            }
-            if constexpr (Deterministic) {
-                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
+                store_dq_block(m_block);
+                if constexpr (Deterministic) {
+                    Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
+                }
             }
         }
         if constexpr (Is_local && Deterministic) {
@@ -876,19 +899,9 @@ struct CollectiveMainloopBwdSm90 {
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
         );
 
-        // Tree mask: constructed only when Is_tree
-        [[maybe_unused]] auto tree_mask = [&]() {
-            if constexpr (Is_tree) {
-                return flash::TreeMask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB, kMaxDepth>(
-                    thread_idx, seqlen_q,
-                    params.node_ranges, params.node_num_ranges,
-                    params.token_to_node, params.block_mask,
-                    params.max_depth, params.num_k_blocks,
-                    cutlass::FastDivmod(1));
-            } else {
-                return 0;
-            }
-        }();
+        // TreeMaskBwdApply: __noinline__ version isolates tree variables from caller registers.
+        // TreeMaskLight: inline version avoids call overhead for short sequences.
+        using TreeMaskApplyNoinline = flash::TreeMaskBwdApply<kBlockM, kBlockN, TiledMmaSdP, SdP_swapAB>;
 
         int m_block = m_block_min;
 
@@ -1081,23 +1094,36 @@ struct CollectiveMainloopBwdSm90 {
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
 
         if constexpr (Is_tree) {
-            // Tree mask: 3-way dispatch based on block_mask value
-            // Merge bm==1 (full tree mask) and bm==3 (causal-only) into one lambda
-            // to reduce bwd_step instantiations (2 instead of 3), lowering icache pressure.
-            auto tree_any_mask_fn = [&](auto& tSrS, int m_block) {
-                if (tree_mask.get_block_mask_value(m_block, n_block) == 3) {
-                    tree_mask.apply_causal_only(tSrS, m_block, n_block);
-                } else {
-                    tree_mask.apply(tSrS, m_block, n_block);
+            // Single bwd_step instantiation with a unified mask_fn.
+            // The mask_fn checks current_bm at runtime:
+            //   bm==2 → no-op (hot path, 92-98% of iterations)
+            //   bm==1/3 → __noinline__ tree mask apply (cold path)
+            // By using __noinline__ for the cold path, tree mask variables
+            // live on a separate call frame and don't pollute the caller's
+            // register allocation for the hot no-op path.
+            uint8_t current_bm = 2;  // default: no mask
+            auto unified_mask_fn = [&](auto& tSrS, int m_block) {
+                if (current_bm != 2) {
+                    // __noinline__ apply isolates tree mask variables from
+                    // the caller's register allocation, keeping the hot path
+                    // (bm==2 no-op) at minimal spill.
+                    TreeMaskApplyNoinline::apply(tSrS, thread_idx, seqlen_q,
+                        params.node_ranges, params.node_num_ranges,
+                        params.token_to_node, params.max_depth,
+                        m_block, n_block, current_bm);
                 }
             };
-            auto tree_no_mask_fn = [](auto& tSrS, int m_block) { };
 
+            // Precomputed contiguous no-mask (bm==2) region per n_block.
+            int const m_nomask_start = params.n_block_nomask_range[n_block * 2];
+            int const m_nomask_end = params.n_block_nomask_range[n_block * 2 + 1];
+
+            // Phase 1: masked head
             CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < m_block_max; ++m_block) {
-                uint8_t bm = tree_mask.get_block_mask_value(m_block, n_block);
-                if (bm == 0) {
-                    // Skip: consume pipelines and handle dQ barriers without computing
+            for (; m_block < m_nomask_start; ++m_block) {
+                current_bm = params.block_mask[m_block * params.num_k_blocks + n_block];
+                if (current_bm == 0) {
+                    // Skip: consume pipelines without computing
                     consumer_wait(pipeline_q, smem_pipe_read);
                     PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
                     consumer_wait(pipeline_do, smem_pipe_read_do_cur);
@@ -1110,10 +1136,35 @@ struct CollectiveMainloopBwdSm90 {
                     pipeline_q.consumer_release(smem_pipe_read);
                     ++smem_pipe_read;
                     if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
-                } else if (bm == 2) {
-                    bwd_step(m_block, tree_no_mask_fn);
-                } else {  // bm == 1 or 3: tree_any_mask_fn handles both
-                    bwd_step(m_block, tree_any_mask_fn);
+                } else {
+                    bwd_step(m_block, unified_mask_fn);
+                }
+            }
+            // Phase 2: no-mask bulk — set current_bm=2 so unified_mask_fn is a no-op
+            current_bm = 2;
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (; m_block < m_nomask_end; ++m_block) {
+                bwd_step(m_block, unified_mask_fn);
+            }
+            // Phase 3: masked tail
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (; m_block < m_block_max; ++m_block) {
+                current_bm = params.block_mask[m_block * params.num_k_blocks + n_block];
+                if (current_bm == 0) {
+                    consumer_wait(pipeline_q, smem_pipe_read);
+                    PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
+                    consumer_wait(pipeline_do, smem_pipe_read_do_cur);
+                    pipeline_do.consumer_release(smem_pipe_read_do_cur);
+                    if constexpr (dQacc_use_TMA) {
+                        int const warp_group_idx = flash::canonical_warp_group_idx_nosync() - 1;
+                        cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warp_group_idx);
+                        cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warp_group_idx);
+                    }
+                    pipeline_q.consumer_release(smem_pipe_read);
+                    ++smem_pipe_read;
+                    if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
+                } else {
+                    bwd_step(m_block, unified_mask_fn);
                 }
             }
         } else {

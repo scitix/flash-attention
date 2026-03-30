@@ -2095,6 +2095,14 @@ mha_bwd_tree(Tensor dout,          // (1, S, H, D_v)
     params.num_nodes = static_cast<int>(num_nodes_val);
     params.num_k_blocks = block_mask_tensor.size(1);
     params.num_m_blocks = block_mask_tensor.size(0);
+
+    // n_block_nomask_range is precomputed in Python and packed after n_block_m_range.
+    // Layout: [m_range (N,2), nomask_range (N,2)] concatenated along dim=0 → (2N, 2).
+    // n_block_m_range pointer covers first N rows; nomask_range starts at offset N*2 ints.
+    {
+        int const num_n_blocks_bwd = n_block_m_range.size(0) / 2;  // packed size is 2N
+        params.n_block_nomask_range = static_cast<int*>(n_block_m_range.data_ptr()) + num_n_blocks_bwd * 2;
+    }
     // Disable PackGQA for tree attention
     params.pack_gqa = false;
 
