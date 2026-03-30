@@ -1542,6 +1542,36 @@ def flash_attn_tree_func(
                 torch.maximum(range_first[:, 1], range_last[:, 1]),
             ], dim=1)
 
+    # Pad metadata to match scheduler's num_blocks_m.
+    # DynamicPersistentTileScheduler may assign m_block values up to num_blocks_m-1,
+    # which is computed as ceil_div(seqlen_q * qhead_per_khead, kBlockM) rounded up
+    # for cluster alignment. Padded rows have range [0,0) → early exit.
+    device = q.device
+    S = q.shape[1]
+    headdim = q.shape[-1]
+    headdim_v = v.shape[-1]
+    kBlockM_fwd, _ = get_tile_size_fwd_sm90(
+        headdim, headdim_v, is_causal=True, is_local=False
+    )
+    if num_heads != num_heads_k:
+        qhead_per_khead = num_heads // num_heads_k
+    else:
+        qhead_per_khead = 1
+    num_blocks_m_needed = (S * qhead_per_khead + kBlockM_fwd - 1) // kBlockM_fwd
+
+    current_m = q_block_n_range_gpu.shape[0]
+    if num_blocks_m_needed > current_m:
+        pad_m = num_blocks_m_needed - current_m
+        q_block_n_range_gpu = torch.cat([
+            q_block_n_range_gpu,
+            torch.zeros(pad_m, 2, dtype=torch.int32, device=device)
+        ], dim=0)
+        num_k = block_mask_gpu.shape[1]
+        block_mask_gpu = torch.cat([
+            block_mask_gpu,
+            torch.zeros(pad_m, num_k, dtype=torch.uint8, device=device)
+        ], dim=0)
+
     # Call C++ kernel
     out_tensor, softmax_lse = flash_attn_3_gpu.fwd_tree(
         q, k, v,
