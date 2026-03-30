@@ -4,13 +4,13 @@
 
 | 文件 | 说明 |
 |------|------|
-| `hopper/tree_mask.h` | TreeMask 结构体，element-level masking + SwapAB（backward）+ PackGQA 支持 |
+| `hopper/tree_mask.h` | TreeMask 结构体，element-level masking + SwapAB（backward）+ PackGQA 支持。`kMaxDepth` 模板参数控制寄存器分配（2/4/8/16 特化） |
 | `hopper/flash.h` | Flash_fwd_params 新增 fwd/bwd tree mask 字段 |
 | `hopper/block.h` | get_n_block_min_max 支持 q_block_n_range |
 | `hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp` | forward tree mask 集成 |
 | `hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp` | backward tree mask 集成 |
-| `hopper/flash_fwd_launch_template.h` | SingleTileScheduler 分发 + cluster 禁用 |
-| `hopper/flash_bwd_launch_template.h` | backward mainloop_args tree 字段透传 |
+| `hopper/flash_fwd_launch_template.h` | Is_tree 编译时分离 + kMaxDepth 运行时分发（2/4/8/16 特化）+ SingleTileScheduler |
+| `hopper/flash_bwd_launch_template.h` | backward Is_tree 分离 + kMaxDepth 分发 + tree mainloop_args 构建 |
 | `hopper/flash_api_stable.cpp` | mha_fwd_tree + mha_bwd_tree stable ABI 入口 |
 | `hopper/flash_api.cpp` | mha_fwd_tree + mha_bwd_tree（torch < 2.9 路径） |
 | `hopper/flash_attn_interface.py` | fwd/bwd Python API + tile size + host 预计算 |

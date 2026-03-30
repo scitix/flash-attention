@@ -1,6 +1,30 @@
 # Tree Attention 性能基准
 
-## Benchmark 设计
+## 最新结果（2026-03-30，kMaxDepth 特化后）
+
+优化后 tree kernel 在所有 compression ratio 下均快于 FA2 varlen baseline。
+
+测试环境：B=1, H=12, H_kv=2, D=128 (Qwen2.5-1.5B GQA), bf16, H100。
+
+| SeqLen | Comp | S_tree | Tree | FA3 Varlen | FA2 Varlen | Tree/FA3 | vs FA2 |
+|--------|------|--------|------|-----------|-----------|---------|--------|
+| 8k×8 | 50% | 32769 | 2.48ms | 2.48ms | 4.85ms | 1.00x | **2.0x faster** |
+| 8k×8 | 65% | 22941 | 1.62ms | 2.48ms | 4.85ms | 0.66x | **3.0x faster** |
+| 8k×8 | 80% | 13113 | 0.84ms | 2.48ms | 4.85ms | 0.34x | **5.8x faster** |
+| 32k×8 | 50% | 131076 | 36.95ms | 41.11ms | 72.68ms | 0.90x | **2.0x faster** |
+| 32k×8 | 65% | 91757 | 23.78ms | 41.11ms | 72.68ms | 0.58x | **3.1x faster** |
+| 32k×8 | 80% | 52431 | 11.45ms | 41.11ms | 72.68ms | 0.28x | **6.3x faster** |
+
+关键优化：`kMaxTreeDepth` 从 32 降到 2（模板特化），节省 60 个寄存器/线程，带来 ~100x 效率提升。
+
+---
+
+## 历史数据（2026-03-27，优化前）
+
+> 以下数据基于优化前的 kernel（kMaxTreeDepth=32），tree 和 varlen 都使用被退化的 FA3 kernel。
+> Tree vs FA3 Varlen 的相对 speedup 仍然有参考价值，但绝对时间已不适用。
+
+### Benchmark 设计
 
 - **Tree attention**：`flash_attn_tree_func` 处理压缩后的 S_tree tokens
 - **Varlen baseline**：`flash_attn_varlen_func(causal=True)`，8 条独立序列，每条 S_varlen/8 tokens
