@@ -1240,6 +1240,283 @@ def test_flash_attn_tree_bwd_vs_varlen_abmin(dtype):
     assert dv_diff <= atol, f"dv diff: {dv_diff:.6f} > {atol}"
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_flash_attn_tree_fwd_vs_varlen_abmin(dtype):
+    """Forward precision test using real ab_min model Q/K/V from Qwen3-1.7B layer 1.
+
+    Complements test_flash_attn_tree_bwd_vs_varlen_abmin. If the forward path
+    is changed from paged gather back to the tree kernel, this test catches the
+    1-ULP precision regression on real data (S=12288, disjoint visible K).
+    """
+    tree_path = os.path.join(ABMIN_DUMPS, "tree_fa3_abmin_layer1.pt")
+    if not os.path.exists(tree_path):
+        pytest.skip(f"ab_min dump not found at {tree_path}")
+
+    device = "cuda"
+    tree_data = torch.load(tree_path, map_location=device, weights_only=False)
+    q = tree_data["q"]
+    k = tree_data["k"]
+    v = tree_data["v"]
+    cu_node_lens = tree_data["cu_node_lens"].to(device).to(torch.int32)
+    node_parent = tree_data["node_parent"].to(device).to(torch.int32)
+    ss = float(tree_data["softmax_scale"])
+
+    S = cu_node_lens[-1].item()
+    cu = cu_node_lens.tolist()
+
+    # Tree forward
+    out_tree, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=ss
+    )
+
+    # Varlen forward (ground truth)
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+    with torch.no_grad():
+        result = flash_attn_varlen_func(
+            q_p, k_p, v_p, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+            softmax_scale=ss, causal=True,
+        )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    # Per-node comparison
+    node_names = ["root(prefix)", "leaf_A", "leaf_B"]
+    max_diff = 0.0
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        tree_branch = out_tree[0, global_idx]
+        vl_branch = out_vl[start:end]
+        diff = (tree_branch.float() - vl_branch.float()).abs().max().item()
+        max_diff = max(max_diff, diff)
+        bitwise = torch.equal(tree_branch, vl_branch)
+        print(f"  branch {b_idx} (leaf {_leaf}): max_diff={diff:.6e} bitwise_eq={bitwise}")
+
+    print(f"\n[fwd_vs_varlen_abmin S={S}] global max_diff: {max_diff:.6e}")
+
+    fwd_atol = 2 * (out_tree + 0.3 - 0.3 - out_tree).abs().max().item()
+    atol = max(fwd_atol, 1e-3)
+    assert max_diff <= atol, f"Tree vs varlen fwd diff: {max_diff:.6f} > atol {atol:.6f}"
+
+
+# ---------------------------------------------------------------------------
+# Larger seqlen fwd/bwd vs varlen (catches K-block boundary edge cases)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["binary", "wide_fanout"])
+@pytest.mark.parametrize("seqlen", [2048, 4096])
+def test_flash_attn_tree_fwd_vs_varlen_large(seqlen, topology, dtype):
+    """Forward vs varlen at larger seqlens — more K-block boundaries exercised."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 4
+    nheads_kv = 2
+    d = 128
+
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_tree, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+    with torch.no_grad():
+        result = flash_attn_varlen_func(
+            q_p, k_p, v_p, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+            softmax_scale=softmax_scale, causal=True,
+        )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    max_diff = 0.0
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        diff = (out_tree[0, global_idx].float() - out_vl[start:end].float()).abs().max().item()
+        max_diff = max(max_diff, diff)
+
+    print(f"\n[fwd_vs_varlen_large {topology}, S={S}, {dtype}] max diff: {max_diff:.6f}")
+
+    fwd_atol = 2 * (out_tree + 0.3 - 0.3 - out_tree).abs().max().item()
+    atol = max(fwd_atol, 1e-3)
+    assert max_diff <= atol, f"Tree vs varlen fwd diff: {max_diff:.6f} > atol {atol:.6f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["binary", "wide_fanout"])
+@pytest.mark.parametrize("seqlen", [2048, 4096])
+def test_flash_attn_tree_bwd_vs_varlen_large(seqlen, topology, dtype):
+    """Backward vs varlen at larger seqlens — more K-block boundaries exercised."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    nheads = 4
+    nheads_kv = 2
+    d = 128
+
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_tree, lse_tree = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+    dout = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    dq_tree, dk_tree, dv_tree = flash_attn_tree_bwd_func(
+        dout, q, k, v, out_tree, lse_tree,
+        cu_node_lens, node_parent, softmax_scale=softmax_scale,
+    )
+
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+
+    q_vl = q_p.detach().clone().requires_grad_(True)
+    k_vl = k_p.detach().clone().requires_grad_(True)
+    v_vl = v_p.detach().clone().requires_grad_(True)
+
+    result = flash_attn_varlen_func(
+        q_vl, k_vl, v_vl, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+        softmax_scale=softmax_scale, causal=True,
+    )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    dout_vl = torch.zeros_like(out_vl)
+    assigned = torch.zeros(S, dtype=torch.bool)
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        for local_pos, global_pos in enumerate(indices):
+            if not assigned[global_pos]:
+                dout_vl[start + local_pos] = dout[0, global_pos]
+                assigned[global_pos] = True
+
+    out_vl.backward(dout_vl)
+
+    dq_mapped = torch.zeros(S, nheads, d, device=device, dtype=torch.float32)
+    dk_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+    dv_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        dq_mapped.index_add_(0, global_idx, q_vl.grad[start:end].float())
+        dk_mapped.index_add_(0, global_idx, k_vl.grad[start:end].float())
+        dv_mapped.index_add_(0, global_idx, v_vl.grad[start:end].float())
+
+    dq_diff = (dq_tree.squeeze(0).float() - dq_mapped).abs().max().item()
+    dk_diff = (dk_tree.squeeze(0).float() - dk_mapped).abs().max().item()
+    dv_diff = (dv_tree.squeeze(0).float() - dv_mapped).abs().max().item()
+    print(f"\n[bwd_vs_varlen_large {topology}, S={S}, {dtype}] dq: {dq_diff:.6f}, dk: {dk_diff:.6f}, dv: {dv_diff:.6f}")
+
+    atol = 0.05
+    assert dq_diff <= atol, f"dq diff: {dq_diff:.6f}"
+    assert dk_diff <= atol, f"dk diff: {dk_diff:.6f}"
+    assert dv_diff <= atol, f"dv diff: {dv_diff:.6f}"
+
+
+# ---------------------------------------------------------------------------
+# Backward GQA/MQA regression
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("topology", ["binary", "wide_fanout"])
+@pytest.mark.parametrize(
+    "nheads,nheads_kv",
+    [(8, 1), (8, 2), (8, 4), (16, 4)],
+)
+@pytest.mark.parametrize("seqlen", [256, 1024])
+def test_flash_attn_tree_bwd_gqa(seqlen, topology, nheads, nheads_kv, dtype):
+    """Backward with various GQA/MQA ratios — ensures gradient correctness
+    across head groupings and tree topologies."""
+    device = "cuda"
+    torch.manual_seed(42)
+
+    d = 128
+
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_tree, lse_tree = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+    dout = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    dq_tree, dk_tree, dv_tree = flash_attn_tree_bwd_func(
+        dout, q, k, v, out_tree, lse_tree,
+        cu_node_lens, node_parent, softmax_scale=softmax_scale,
+    )
+
+    # Varlen ground truth
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+
+    q_vl = q_p.detach().clone().requires_grad_(True)
+    k_vl = k_p.detach().clone().requires_grad_(True)
+    v_vl = v_p.detach().clone().requires_grad_(True)
+
+    result = flash_attn_varlen_func(
+        q_vl, k_vl, v_vl, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+        softmax_scale=softmax_scale, causal=True,
+    )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    dout_vl = torch.zeros_like(out_vl)
+    assigned = torch.zeros(S, dtype=torch.bool)
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        for local_pos, global_pos in enumerate(indices):
+            if not assigned[global_pos]:
+                dout_vl[start + local_pos] = dout[0, global_pos]
+                assigned[global_pos] = True
+
+    out_vl.backward(dout_vl)
+
+    dq_mapped = torch.zeros(S, nheads, d, device=device, dtype=torch.float32)
+    dk_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+    dv_mapped = torch.zeros(S, nheads_kv, d, device=device, dtype=torch.float32)
+
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        dq_mapped.index_add_(0, global_idx, q_vl.grad[start:end].float())
+        dk_mapped.index_add_(0, global_idx, k_vl.grad[start:end].float())
+        dv_mapped.index_add_(0, global_idx, v_vl.grad[start:end].float())
+
+    dq_diff = (dq_tree.squeeze(0).float() - dq_mapped).abs().max().item()
+    dk_diff = (dk_tree.squeeze(0).float() - dk_mapped).abs().max().item()
+    dv_diff = (dv_tree.squeeze(0).float() - dv_mapped).abs().max().item()
+    print(f"\n[bwd_gqa {topology}, S={S}, H={nheads}, Hkv={nheads_kv}, {dtype}] "
+          f"dq: {dq_diff:.6f}, dk: {dk_diff:.6f}, dv: {dv_diff:.6f}")
+
+    atol = 0.05
+    assert dq_diff <= atol, f"dq diff: {dq_diff:.6f}"
+    assert dk_diff <= atol, f"dk diff: {dk_diff:.6f}"
+    assert dv_diff <= atol, f"dv diff: {dv_diff:.6f}"
+
+
 # ===========================================================================
 # Bug reproducer: single_node + GQA / MQA
 # ===========================================================================
