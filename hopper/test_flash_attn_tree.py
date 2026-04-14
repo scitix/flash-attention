@@ -8,12 +8,14 @@ Run:
 """
 
 import math
+import os
 import pytest
 import torch
 import torch.nn.functional as F
 
 from flash_attn_interface import (
     flash_attn_tree_func, flash_attn_tree_bwd_func, flash_attn_varlen_func,
+    precompute_tree_metadata,
 )
 
 
@@ -82,6 +84,39 @@ def make_wide_fanout(S: int, fan: int = 4):
         cu.append(cu[-1] + l)
     cu_node_lens = torch.tensor(cu, dtype=torch.int32)
     node_parent = torch.tensor([-1] + [0] * fan, dtype=torch.int32)
+    return cu_node_lens, node_parent
+
+
+def make_shared_prefix_forest(prefix_len, leaf_lens):
+    """Trie shape used by slime-trainer when packing multiple samples into one
+    flash_attn_tree_func call: a single shared-prefix root, with one leaf node
+    per sample as a direct child.
+
+    Layout in the flattened sequence (DFS preorder):
+        [ root_prefix | leaf_0 | leaf_1 | ... | leaf_{K-1} ]
+
+    Each leaf only sees the shared root + itself. Critically, sibling leaves
+    cannot see each other, so for leaf_i with i >= 1 the visible K positions
+    have HOLES (skipping leaf_0..leaf_{i-1}). This is the structural property
+    that distinguishes a heterogeneous forest from the existing
+    `make_wide_fanout` test (which uses equal-length siblings) — and is what
+    BUG_REPORT_MIXED_LEAF_LENGTHS.md says triggers the kernel bug.
+
+    Args:
+        prefix_len: length of the shared root prefix node (> 0).
+        leaf_lens:  list of leaf lengths (one per sample).
+
+    Returns:
+        cu_node_lens: [K+2], int32
+        node_parent:  [K+1],  int32
+    """
+    cu = [0, prefix_len]
+    par = [-1]  # root prefix
+    for L in leaf_lens:
+        cu.append(cu[-1] + L)
+        par.append(0)  # parent = root prefix (node id 0)
+    cu_node_lens = torch.tensor(cu, dtype=torch.int32)
+    node_parent = torch.tensor(par, dtype=torch.int32)
     return cu_node_lens, node_parent
 
 
@@ -421,6 +456,227 @@ def test_flash_attn_tree_hdim64(dtype):
     atol = max(fwd_atol, 1e-3)
     print(f"\n[hdim64 wide_fanout, S={actual_S}, {dtype}] max diff: {max_diff:.6f}")
     assert max_diff <= atol
+
+
+# ---------------------------------------------------------------------------
+# Mixed-leaf-length forest reproducer (BUG_REPORT_MIXED_LEAF_LENGTHS.md)
+# ---------------------------------------------------------------------------
+#
+# slime-trainer packs multiple independent samples into ONE flash_attn_tree_func
+# call as a forest of disjoint prefix→leaf chains. The bug fires when the
+# leaves in the same call have different lengths: one leaf gets the right
+# answer, the other gets a deterministic wrong answer (max abs diff ~2.76 on
+# log_probs in the minimal case, ~15 in the worst case where the long leaf is
+# at index 0). Pure forests (all leaves same length) are bitwise correct.
+#
+# These tests construct exactly that layout and assert per-leaf correctness
+# against the dense-mask reference, so we can iterate on the kernel fix
+# without going through the full slime-trainer cluster benchmark.
+#
+# Real-world shape from the report: leaf lengths 485 / 6344, prefix lengths
+# 3063 / 1375. We test that exact pair plus several smaller variants that
+# preserve the heterogeneity property (different leaf lengths in one call).
+
+
+# Each entry is a (prefix_len, leaf_lens) tuple describing a single
+# shared-prefix forest (one root node + K sibling leaves). The sibling-with-
+# holes layout is the property that distinguishes this from the existing
+# wide_fanout test (equal-length children).
+#
+# The "real_*" entries are the EXACT shapes that the slime-trainer trie
+# builder produces from
+# `/mnt/hisys-data/yhuai/slime-trainer/bug_repro_fa3_tree/{ab_min,abab,baba}.pt`:
+# A and B share a 727-token system prefix; after `_compress_trie` sorts
+# children by token key, A's unique 2821 tokens come first and B's unique
+# 6992 tokens come second. The smaller "abN_*" entries reproduce the same
+# structural property (heterogeneous siblings + shared prefix) at smaller
+# sizes so failure → repro → fix iteration is cheap.
+MIXED_LEAF_FORESTS = {
+    # Real shapes from ab_min.pt / abab_x32.pt / baba_x32.pt (extracted via
+    # slime-trainer's _compress_trie + build_tree_topology). All three .pt
+    # files produce the same trie shape after DP=2 load balance, since each
+    # rank ends up with one A and one B sequence regardless of source order.
+    "real_ab_min": (727, [2821, 6992]),
+    # Smaller variants — same structural property, faster compile/run.
+    "shared64_a64_b512":  (64,  [64, 512]),
+    "shared64_a512_b64":  (64,  [512, 64]),
+    "shared8_a32_b256":   (8,   [32, 256]),
+    "shared8_a256_b32":   (8,   [256, 32]),
+    # 4-leaf shared-prefix forest (mixed lengths) — analogue of abab/baba.
+    "shared64_x4_mixed":  (64,  [64, 512, 64, 512]),
+    "shared64_x4_baba":   (64,  [512, 64, 512, 64]),
+    # Homogeneous controls — should always pass.
+    "shared64_pure_64":   (64,  [64, 64]),
+    "shared64_pure_512":  (64,  [512, 512]),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("use_precomputed", [False, True],
+                          ids=["inline_metadata", "precomputed_metadata"])
+@pytest.mark.parametrize("forest_name", list(MIXED_LEAF_FORESTS.keys()))
+@pytest.mark.parametrize(
+    "heads",
+    [
+        (4, 4),    # MHA
+        (16, 2),   # GQA 8:1 (slime-trainer Qwen3-1.7B per-rank shape after TP=2)
+        (8, 4),    # GQA 2:1 (alt slime per-rank shape)
+    ],
+    ids=["mha", "gqa8to1", "gqa2to1"],
+)
+def test_flash_attn_tree_mixed_leaf_lengths(forest_name, heads, use_precomputed, dtype):
+    """Shared-prefix forest with sibling leaves of different lengths.
+
+    Reproduces BUG_REPORT_MIXED_LEAF_LENGTHS.md. Asserts per-leaf max-abs
+    diff vs dense-mask reference is below bf16 noise floor for every leaf.
+    """
+    device = "cuda"
+    torch.manual_seed(2026)
+    nheads, nheads_kv = heads
+    d = 128
+
+    prefix_len, leaf_lens = MIXED_LEAF_FORESTS[forest_name]
+    cu_node_lens, node_parent = make_shared_prefix_forest(prefix_len, leaf_lens)
+    actual_S = cu_node_lens[-1].item()
+
+    q = torch.randn(1, actual_S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, actual_S, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    if use_precomputed:
+        # Mirror slime-trainer's path: precompute metadata once on the cu/par
+        # tensors and pass via tree_metadata=. This exercises the precompute
+        # branch (potentially different from the inline-compute branch).
+        tree_meta = precompute_tree_metadata(
+            cu_node_lens, node_parent, headdim=d, headdim_v=d, device=q.device
+        )
+        out_fa, lse_fa = flash_attn_tree_func(
+            q, k, v, cu_node_lens, node_parent,
+            softmax_scale=softmax_scale, tree_metadata=tree_meta,
+        )
+    else:
+        out_fa, lse_fa = flash_attn_tree_func(
+            q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+        )
+
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)
+    out_ref, lse_ref = attention_ref_with_mask(q, k, v, mask, softmax_scale)
+    out_ref_dt = out_ref.to(dtype)
+
+    fwd_atol = 2 * (out_ref_dt + 0.3 - 0.3 - out_ref_dt).abs().max().item()
+    atol = max(fwd_atol, 5e-3)
+
+    # Per-leaf diagnostics: walk every node and report max-abs / mean-abs.
+    cu = cu_node_lens.tolist()
+    par = node_parent.tolist()
+    diff = (out_fa - out_ref_dt).abs()  # [1, S, H, D]
+    print(
+        f"\n[{forest_name}, heads={heads}, S={actual_S}] "
+        f"global max_diff={diff.max().item():.6f} atol={atol:.6f}"
+    )
+    overall_bad = []
+    for n_id, parent in enumerate(par):
+        s, e = cu[n_id], cu[n_id + 1]
+        if e <= s:
+            continue
+        node_diff = diff[0, s:e].max().item()
+        kind = "leaf" if parent != -1 else "prefix"
+        flag = "  OK" if node_diff <= atol else "  ❌"
+        print(f"  node{n_id:2d} ({kind:6s}) range=[{s:5d},{e:5d}) "
+              f"max_diff={node_diff:.6f}{flag}")
+        if node_diff > atol:
+            overall_bad.append((n_id, node_diff))
+
+    assert not overall_bad, (
+        f"{forest_name}: {len(overall_bad)} nodes have diff > atol={atol:.4f}: "
+        + ", ".join(f"node{n}={d:.4f}" for n, d in overall_bad)
+    )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end repro using the slime-trainer trie tensors directly.
+# ---------------------------------------------------------------------------
+#
+# `hopper/test_data_mixed_leaf_lens.pt` is a small (~5KB) dump of the actual
+# (cu_node_lens, node_parent) tensors that the slime-trainer trie builder
+# produces from `bug_repro_fa3_tree/{ab_min,abab,baba}.pt` after DP=2 load
+# balancing. We import them here so the kernel test sees byte-identical
+# topology to the cluster failure, with no need to re-run slime-trainer's
+# pipeline (which depends on Megatron / Ray / SGLang and a real GPU).
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize(
+    "heads",
+    [
+        (4, 4),
+        (16, 2),
+    ],
+    ids=["mha", "gqa8to1"],
+)
+@pytest.mark.parametrize("name_rank", [
+    ("ab_min", 0), ("ab_min", 1),
+    ("abab",   0), ("abab",   1),
+    ("baba",   0), ("baba",   1),
+])
+def test_flash_attn_tree_slime_real_topologies(name_rank, heads, dtype):
+    """Run flash_attn_tree_func on the literal slime trie topologies.
+
+    Skipped if `hopper/test_data_mixed_leaf_lens.pt` is not present (it is
+    generated offline by extract_tree.py from the .pt files in
+    /mnt/hisys-data/yhuai/slime-trainer/bug_repro_fa3_tree/).
+    """
+    import os
+    data_path = os.path.join(os.path.dirname(__file__), "test_data_mixed_leaf_lens.pt")
+    if not os.path.exists(data_path):
+        pytest.skip(f"slime trie dump not found at {data_path}")
+    name, rank = name_rank
+    blob = torch.load(data_path, map_location="cpu", weights_only=False)
+    if name not in blob:
+        pytest.skip(f"name {name} not in dump")
+    entry = blob[name][rank]
+    cu_node_lens = entry["cu_node_lens"]
+    node_parent = entry["node_parent"]
+    S = int(cu_node_lens[-1].item())
+
+    device = "cuda"
+    torch.manual_seed(2026)
+    nheads, nheads_kv = heads
+    d = 128
+
+    q = torch.randn(1, S, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, S, nheads_kv, d, device=device, dtype=dtype)
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_fa, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale
+    )
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)
+    out_ref, _ = attention_ref_with_mask(q, k, v, mask, softmax_scale)
+    out_ref_dt = out_ref.to(dtype)
+
+    diff = (out_fa - out_ref_dt).abs()
+    fwd_atol = 2 * (out_ref_dt + 0.3 - 0.3 - out_ref_dt).abs().max().item()
+    atol = max(fwd_atol, 5e-3)
+
+    cu = cu_node_lens.tolist()
+    par = node_parent.tolist()
+    print(f"\n[slime {name} rank{rank} heads={heads}] S={S} nodes={len(par)} "
+          f"global_max_diff={diff.max().item():.6f} atol={atol:.6f}")
+    bad = []
+    for nid, parent in enumerate(par):
+        s, e = cu[nid], cu[nid + 1]
+        if e <= s:
+            continue
+        nd = diff[0, s:e].max().item()
+        kind = "root" if parent == -1 else f"child(p={parent})"
+        flag = "OK" if nd <= atol else "❌"
+        print(f"  node{nid:2d} {kind:12s} [{s:6d},{e:6d}) len={e-s:5d} max_diff={nd:.6f} {flag}")
+        if nd > atol:
+            bad.append((nid, nd))
+    assert not bad, f"slime {name} rank{rank}: bad nodes {bad}"
 
 
 # ---------------------------------------------------------------------------
@@ -829,3 +1085,311 @@ def test_flash_attn_tree_bwd_vs_varlen(seqlen, topology, dtype):
     assert dq_diff <= atol, f"dq diff: {dq_diff:.6f}"
     assert dk_diff <= atol, f"dk diff: {dk_diff:.6f}"
     assert dv_diff <= atol, f"dv diff: {dv_diff:.6f}"
+
+
+# ---------------------------------------------------------------------------
+# Backward precision test on real ab_min dump (leaf B = disjoint visible K)
+# ---------------------------------------------------------------------------
+
+ABMIN_DUMPS = os.path.join(os.path.dirname(__file__), "upstream_repro", "dumps")
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_flash_attn_tree_bwd_vs_varlen_abmin(dtype):
+    """Backward precision test using real ab_min model Q/K/V from Qwen3-1.7B layer 1.
+
+    This is the same data that exposed the forward 1-ULP precision issue.
+    Tree topology: root(727) -> leaf_A(2821) + leaf_B(8740).
+    Leaf B has disjoint visible K ranges: [0,727) + [3548,12288).
+
+    We compare tree backward gradients against varlen backward gradients
+    (the ground truth) with proper prefix gradient accumulation.
+    The forward precision issue (different K-block partition -> different
+    fp32 online softmax trajectory) also affects backward (dQ, dK, dV),
+    since the backward kernel uses the same forest-physical K-block iteration.
+    """
+    tree_path = os.path.join(ABMIN_DUMPS, "tree_fa3_abmin_layer1.pt")
+    bb_path = os.path.join(ABMIN_DUMPS, "varlen_bb_layer1.pt")
+    if not os.path.exists(tree_path):
+        pytest.skip(f"ab_min dump not found at {tree_path}")
+
+    device = "cuda"
+    torch.manual_seed(42)
+
+    # Load real model data
+    tree_data = torch.load(tree_path, map_location=device, weights_only=False)
+    q = tree_data["q"]          # [1, 12288, 8, 128]
+    k = tree_data["k"]          # [1, 12288, 4, 128]
+    v = tree_data["v"]          # [1, 12288, 4, 128]
+    cu_node_lens = tree_data["cu_node_lens"].to(device)  # [0, 727, 3548, 12288]
+    node_parent = tree_data["node_parent"].to(device)    # [-1, 0, 0]
+    ss = float(tree_data["softmax_scale"])
+
+    S = cu_node_lens[-1].item()        # 12288
+    H_q = q.shape[2]                   # 8
+    H_kv = k.shape[2]                  # 4
+    D = q.shape[3]                     # 128
+
+    # --- Tree forward + backward ---
+    out_tree, lse_tree = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=ss
+    )
+    dout = torch.randn(1, S, H_q, D, device=device, dtype=dtype)
+
+    dq_tree, dk_tree, dv_tree = flash_attn_tree_bwd_func(
+        dout, q, k, v, out_tree, lse_tree,
+        cu_node_lens, node_parent, softmax_scale=ss,
+    )
+
+    # --- Varlen forward + backward (ground truth) ---
+    q_p, k_p, v_p, cu_seqlens, max_seqlen, branches = expand_tree_to_varlen(
+        q, k, v, cu_node_lens, node_parent
+    )
+
+    q_vl = q_p.detach().clone().requires_grad_(True)
+    k_vl = k_p.detach().clone().requires_grad_(True)
+    v_vl = v_p.detach().clone().requires_grad_(True)
+
+    result = flash_attn_varlen_func(
+        q_vl, k_vl, v_vl, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
+        softmax_scale=ss, causal=True,
+    )
+    out_vl = result[0] if isinstance(result, tuple) else result
+
+    # Build varlen dout: prefix tokens get dout only in the FIRST branch
+    dout_vl = torch.zeros_like(out_vl)
+    assigned = torch.zeros(S, dtype=torch.bool)
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        for local_pos, global_pos in enumerate(indices):
+            if not assigned[global_pos]:
+                dout_vl[start + local_pos] = dout[0, global_pos]
+                assigned[global_pos] = True
+
+    out_vl.backward(dout_vl)
+
+    # Accumulate varlen grads back to original positions (float32 for precision)
+    dq_vl = torch.zeros(S, H_q, D, device=device, dtype=torch.float32)
+    dk_vl = torch.zeros(S, H_kv, D, device=device, dtype=torch.float32)
+    dv_vl = torch.zeros(S, H_kv, D, device=device, dtype=torch.float32)
+
+    for b_idx, (_leaf, indices) in enumerate(branches):
+        start = cu_seqlens[b_idx].item()
+        end = cu_seqlens[b_idx + 1].item()
+        global_idx = torch.tensor(indices, dtype=torch.long, device=device)
+        dq_vl.index_add_(0, global_idx, q_vl.grad[start:end].float())
+        dk_vl.index_add_(0, global_idx, k_vl.grad[start:end].float())
+        dv_vl.index_add_(0, global_idx, v_vl.grad[start:end].float())
+
+    # --- Compare per-node ---
+    cu = cu_node_lens.tolist()
+    node_names = ["root(prefix)", "leaf_A", "leaf_B"]
+
+    print(f"\n[bwd_vs_varlen_abmin] S={S}, H_q={H_q}, H_kv={H_kv}, D={D}, scale={ss:.6f}")
+    print(f"  Tree topology: root={cu[1]}, leaf_A={cu[2]-cu[1]}, leaf_B={cu[3]-cu[2]}")
+    print(f"  {'Node':<16} {'dq_max':>10} {'dk_max':>10} {'dv_max':>10}")
+    print(f"  {'-'*48}")
+
+    for n_idx in range(len(node_names)):
+        s, e = cu[n_idx], cu[n_idx + 1]
+        dq_diff_n = (dq_tree[0, s:e].float() - dq_vl[s:e]).abs().max().item()
+        dk_diff_n = (dk_tree[0, s:e].float() - dk_vl[s:e]).abs().max().item()
+        dv_diff_n = (dv_tree[0, s:e].float() - dv_vl[s:e]).abs().max().item()
+        print(f"  {node_names[n_idx]:<16} {dq_diff_n:>10.6f} {dk_diff_n:>10.6f} {dv_diff_n:>10.6f}")
+
+    # Global comparison
+    dq_diff = (dq_tree.squeeze(0).float() - dq_vl).abs().max().item()
+    dk_diff = (dk_tree.squeeze(0).float() - dk_vl).abs().max().item()
+    dv_diff = (dv_tree.squeeze(0).float() - dv_vl).abs().max().item()
+    print(f"  {'GLOBAL':<16} {dq_diff:>10.6f} {dk_diff:>10.6f} {dv_diff:>10.6f}")
+
+    # Also report leaf_B specifically (the problematic node with disjoint K ranges)
+    s_B, e_B = cu[2], cu[3]
+    dq_B = (dq_tree[0, s_B:e_B].float() - dq_vl[s_B:e_B]).abs()
+    dk_B = (dk_tree[0, s_B:e_B].float() - dk_vl[s_B:e_B]).abs()
+    dv_B = (dv_tree[0, s_B:e_B].float() - dv_vl[s_B:e_B]).abs()
+    print(f"\n  Leaf B stats (disjoint visible K):")
+    print(f"    dq: max={dq_B.max().item():.6f} mean={dq_B.mean().item():.6f} "
+          f"nonzero_frac={( dq_B > 0).float().mean().item():.4f}")
+    print(f"    dk: max={dk_B.max().item():.6f} mean={dk_B.mean().item():.6f} "
+          f"nonzero_frac={(dk_B > 0).float().mean().item():.4f}")
+    print(f"    dv: max={dv_B.max().item():.6f} mean={dv_B.mean().item():.6f} "
+          f"nonzero_frac={(dv_B > 0).float().mean().item():.4f}")
+
+    # Forward comparison for reference
+    out_fwd_diff_B = (out_tree[0, s_B:e_B].float() - out_vl[cu_seqlens[1].item():cu_seqlens[2].item()].float()).abs()
+    # Note: out_vl leaf_B corresponds to the second branch in the expanded varlen
+    # We need to find the right branch for leaf_B
+    for b_idx, (leaf_id, indices) in enumerate(branches):
+        if leaf_id == 2:  # leaf_B is node 2
+            vl_start = cu_seqlens[b_idx].item()
+            vl_end = cu_seqlens[b_idx + 1].item()
+            # leaf_B's own tokens start at offset = prefix_len in the branch
+            prefix_len = cu[1]  # root node length
+            leaf_B_vl_out = out_vl[vl_start + prefix_len : vl_end].detach()
+            leaf_B_tree_out = out_tree[0, s_B:e_B]
+            fwd_diff_B = (leaf_B_tree_out.float() - leaf_B_vl_out.float()).abs()
+            print(f"\n  Forward ref (leaf B own tokens): max={fwd_diff_B.max().item():.6f} "
+                  f"bitwise_eq={torch.equal(leaf_B_tree_out, leaf_B_vl_out)}")
+            break
+
+    # Tolerance: backward has ~same magnitude fp32 noise as forward.
+    # For real model data with 12k tokens the existing 0.05 atol should hold.
+    atol = 0.05
+    assert dq_diff <= atol, f"dq diff: {dq_diff:.6f} > {atol}"
+    assert dk_diff <= atol, f"dk diff: {dk_diff:.6f} > {atol}"
+    assert dv_diff <= atol, f"dv diff: {dv_diff:.6f} > {atol}"
+
+
+# ===========================================================================
+# Bug reproducer: single_node + GQA / MQA
+# ===========================================================================
+#
+# Reported by: slime-trainer Qwen3-30B-A3B tree-attention benchmark (run 16,
+# 2026-04-08).  See ../BUG_REPORT_GQA_SINGLE_NODE.md for the full diagnosis
+# trail (12 cluster runs over 5 hours).
+#
+# Symptom: flash_attn_tree_func produces wrong output (max diff vs torch
+# float32 reference ≈ 1e-1, vs the expected ≈ 1e-3 for bf16 noise) when
+#   - tree topology is single_node ([0, S], parent=[-1])
+#   - K/V has fewer heads than Q (any GQA / MQA: H_kv < H)
+#
+# Existing tests do NOT cover this combination:
+#   - test_flash_attn_tree_single_node_matches_causal: MHA only (H==H_kv)
+#   - test_flash_attn_tree_mqa: binary tree, NOT single_node
+#   - test_flash_attn_tree_packgqa: binary tree, NOT single_node
+#   - test_flash_attn_tree_output: parametrized but only with H=4, H_kv=2
+#     (GQA 2:1) and seqlens up to 2048 — does not exercise the (single_node,
+#     H_kv=1) path that breaks for the production model
+#
+# In the production hit (Qwen3-30B-A3B with TP=4):
+#   q.shape = (1, 12288, 8, 128)  per rank
+#   k.shape = (1, 12288, 1, 128)  per rank   ← MQA
+#   tree-vs-torch ref max_diff ≈ 5e-2 to 1.2e+0 (vs expected ≈ 1e-3 bf16)
+#
+# Workaround in slime-trainer: manually replicate K/V along the head dim
+# (`k.repeat_interleave(H/H_kv, dim=2)`) before calling flash_attn_tree_func
+# so the kernel sees MHA shapes.  This fixes the output but doubles K/V
+# memory traffic into the kernel.  See
+# /mnt/hisys-data/yhuai/slime-trainer/.claude/worktrees/tree-attention/
+#   slime_trainer/monkey_patch/tree_training_patch/module_megatron.py
+# (TreeAttention._forward_fa3) for the workaround code.
+#
+# These tests use the SAME ground-truth path as the existing tests
+# (build_dense_tree_mask + attention_ref_with_mask), so any fix that
+# satisfies them is consistent with the rest of the suite.
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize(
+    "nheads,nheads_kv,label",
+    [
+        (8, 1, "MQA_8to1"),
+        (16, 2, "GQA_8to1"),
+        (32, 4, "GQA_8to1_global"),
+        (8, 4, "GQA_2to1"),
+        (8, 2, "GQA_4to1"),
+    ],
+)
+@pytest.mark.parametrize("seqlen", [256, 1024, 4096, 12288])
+def test_flash_attn_tree_single_node_gqa(seqlen, nheads, nheads_kv, label, dtype):
+    """Single-node tree + GQA/MQA — currently broken in flash_attn_tree_func.
+
+    For a single-node tree the mask is exactly standard causal, so the kernel
+    output should match flash_attn_varlen_func(causal=True) within bf16
+    numerical noise.  Currently it does not.
+
+    See ../BUG_REPORT_GQA_SINGLE_NODE.md.
+    """
+    device = "cuda"
+    torch.manual_seed(42)
+
+    d = 128
+    cu_node_lens = torch.tensor([0, seqlen], dtype=torch.int32)
+    node_parent = torch.tensor([-1], dtype=torch.int32)
+
+    q = torch.randn(1, seqlen, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, seqlen, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, seqlen, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_tree, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale,
+    )
+
+    mask = build_dense_tree_mask(cu_node_lens, node_parent)  # = causal lower-tri
+    out_ref, _ = attention_ref_with_mask(q, k, v, mask, softmax_scale)
+    out_ref = out_ref.to(dtype)
+
+    max_diff = (out_tree - out_ref).abs().max().item()
+    fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
+    atol = max(fwd_atol, 1e-3)
+    print(
+        f"\n[single_node_GQA S={seqlen} H={nheads} H_kv={nheads_kv} ({label}) {dtype}] "
+        f"max diff: {max_diff:.6f} atol: {atol:.6f}"
+    )
+    assert max_diff <= atol, (
+        f"single_node + GQA bug: max_diff {max_diff:.6f} > atol {atol:.6f} "
+        f"(H={nheads}, H_kv={nheads_kv}, S={seqlen})"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize(
+    "nheads,nheads_kv",
+    [(8, 1), (16, 2), (8, 4)],
+)
+@pytest.mark.parametrize("seqlen", [256, 1024])
+def test_flash_attn_tree_single_node_gqa_matches_varlen(
+    seqlen, nheads, nheads_kv, dtype
+):
+    """Same bug as above, but compares against flash_attn_varlen_func.
+
+    Asserts flash_attn_tree_func with single-node tree == flash_attn_varlen_func
+    with cu_seqlens=[0, S] and causal=True, on the same Q/K/V.
+
+    Both kernels live in this repo and accept the same Q/K/V layout.  For a
+    single-node tree they are mathematically the same operation, so the
+    output should match within bf16 noise (~1e-3).
+    """
+    device = "cuda"
+    torch.manual_seed(7)
+
+    d = 128
+    cu_node_lens = torch.tensor([0, seqlen], dtype=torch.int32)
+    node_parent = torch.tensor([-1], dtype=torch.int32)
+
+    q = torch.randn(1, seqlen, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(1, seqlen, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(1, seqlen, nheads_kv, d, device=device, dtype=dtype)
+
+    softmax_scale = 1.0 / math.sqrt(d)
+
+    out_tree, _ = flash_attn_tree_func(
+        q, k, v, cu_node_lens, node_parent, softmax_scale=softmax_scale,
+    )
+
+    cu_seqlens = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
+    out_varlen = flash_attn_varlen_func(
+        q.squeeze(0), k.squeeze(0), v.squeeze(0),
+        cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=seqlen, max_seqlen_k=seqlen,
+        softmax_scale=softmax_scale, causal=True,
+    )
+    if isinstance(out_varlen, tuple):
+        out_varlen = out_varlen[0]
+    out_varlen = out_varlen.unsqueeze(0)
+
+    max_diff = (out_tree - out_varlen).abs().max().item()
+    print(
+        f"\n[single_node_GQA_vs_varlen S={seqlen} H={nheads} H_kv={nheads_kv} {dtype}] "
+        f"max diff: {max_diff:.6f}"
+    )
+    # bf16 noise tolerance — these two kernels compute the same thing on
+    # the same Q/K/V; mismatches above this indicate a real divergence.
+    atol = 5e-3
+    assert max_diff <= atol, (
+        f"flash_attn_tree_func disagrees with flash_attn_varlen_func on "
+        f"single-node tree: max_diff {max_diff:.6f} > atol {atol:.6f} "
+        f"(H={nheads}, H_kv={nheads_kv}, S={seqlen})"
+    )

@@ -111,10 +111,15 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     int seqlen_q = !is_varlen_q ? params.seqlen_q : params.total_q;
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? (params.kv_batch_idx ? params.b_k : params.b) : 1;
+    // For varlen + paged KV: the batch/page stride must be non-zero even when
+    // is_varlen_k is true, because PagedKVManager indexes pages via this stride.
+    // Standard varlen (no pages) uses 0 since K is packed and offset via cu_seqlens_k.
+    auto k_page_or_batch_stride = (!is_varlen_k || params.page_table) ? params.k_batch_stride : 0;
+    auto v_page_or_batch_stride = (!is_varlen_k || params.page_table) ? params.v_batch_stride : 0;
     typename CollectiveMainloop::StrideV v_strides =
         cute::conditional_return<!V_colmajor>(
-            make_stride(params.v_row_stride, _1{}, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0),
-            make_stride(_1{}, params.v_dim_stride, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0));
+            make_stride(params.v_row_stride, _1{}, params.v_head_stride, v_page_or_batch_stride),
+            make_stride(_1{}, params.v_dim_stride, params.v_head_stride, v_page_or_batch_stride));
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
         {seqlen_q, params.d, params.h, batch_q},  // shape_Q
@@ -122,7 +127,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         static_cast<Element*>(params.k_ptr),
         {!params.page_table ? (!is_varlen_k ? params.seqlen_k : params.total_k) : params.page_size,
          params.d, params.h_k, !params.page_table ? batch_k : params.num_pages},  // shape_K
-        {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0},  // stride_K
+        {params.k_row_stride, _1{}, params.k_head_stride, k_page_or_batch_stride},  // stride_K
         static_cast<Element*>(params.v_ptr),
         params.dv,  // headdim_v
         v_strides,  // stride_V

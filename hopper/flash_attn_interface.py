@@ -1214,6 +1214,94 @@ def compute_token_to_node(
     return token_to_node
 
 
+def compute_logical_kblock_runs(
+    node_ranges: torch.Tensor,      # [N, max_depth, 2], int32
+    node_num_ranges: torch.Tensor,  # [N], int32
+    kBlockN: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Compute per-node logical K-block runs for kernel-side gather.
+
+    For each node N, the visible K positions are node_ranges[N] — a sorted list
+    of disjoint [start, end) intervals. We tile these into logical K-blocks of
+    kBlockN positions each. Each logical K-block is described by 1+ contiguous
+    "runs" (forest_offset, count), where runs come from different node_ranges
+    intervals that contribute to the same logical K-block.
+
+    Returns:
+        k_block_runs:     [N, max_k_blocks, max_runs_per_kb, 2], int32
+                          last dim = (forest_row_offset, num_rows)
+        k_block_num_runs: [N, max_k_blocks], int32
+        node_num_k_blocks:[N], int32  — number of logical K-blocks per node
+        max_k_blocks:     int — max across all nodes
+    """
+    N = len(node_num_ranges)
+    nr = node_ranges.cpu()
+    nnr = node_num_ranges.cpu()
+
+    all_node_runs = []  # list of list of list of (offset, count) per node per k_block
+    max_k_blocks = 0
+
+    for n in range(N):
+        num_ranges = nnr[n].item()
+        # Collect all visible positions as ordered runs
+        ranges = [(nr[n, r, 0].item(), nr[n, r, 1].item()) for r in range(num_ranges)]
+        total_visible = sum(e - s for s, e in ranges)
+        num_kb = (total_visible + kBlockN - 1) // kBlockN
+
+        # Tile visible positions into logical K-blocks of kBlockN
+        kb_runs = []  # per logical k_block: list of (forest_offset, count)
+        pos_in_kb = 0  # how many positions filled in current logical k_block
+        current_kb_runs = []
+        range_idx = 0
+        range_offset = 0  # offset within current range
+
+        while range_idx < num_ranges:
+            r_start, r_end = ranges[range_idx]
+            r_remaining = (r_end - r_start) - range_offset
+            space_in_kb = kBlockN - pos_in_kb
+
+            take = min(r_remaining, space_in_kb)
+            current_kb_runs.append((r_start + range_offset, take))
+            pos_in_kb += take
+            range_offset += take
+
+            if range_offset >= (r_end - r_start):
+                range_idx += 1
+                range_offset = 0
+
+            if pos_in_kb >= kBlockN:
+                kb_runs.append(current_kb_runs)
+                current_kb_runs = []
+                pos_in_kb = 0
+
+        if current_kb_runs:
+            kb_runs.append(current_kb_runs)
+
+        all_node_runs.append(kb_runs)
+        max_k_blocks = max(max_k_blocks, len(kb_runs))
+
+    # Find max runs per k_block across all nodes and k_blocks
+    max_runs_per_kb = 1
+    for node_runs in all_node_runs:
+        for kb in node_runs:
+            max_runs_per_kb = max(max_runs_per_kb, len(kb))
+
+    # Pack into tensors
+    k_block_runs = torch.zeros(N, max_k_blocks, max_runs_per_kb, 2, dtype=torch.int32)
+    k_block_num_runs = torch.zeros(N, max_k_blocks, dtype=torch.int32)
+    node_num_k_blocks = torch.zeros(N, dtype=torch.int32)
+
+    for n, node_runs in enumerate(all_node_runs):
+        node_num_k_blocks[n] = len(node_runs)
+        for kb_idx, runs in enumerate(node_runs):
+            k_block_num_runs[n, kb_idx] = len(runs)
+            for r_idx, (offset, count) in enumerate(runs):
+                k_block_runs[n, kb_idx, r_idx, 0] = offset
+                k_block_runs[n, kb_idx, r_idx, 1] = count
+
+    return k_block_runs, k_block_num_runs, node_num_k_blocks, max_k_blocks
+
+
 def get_tile_size_fwd_sm90(headdim, headdim_v=None, is_causal=False, is_local=False,
                            paged_kv_non_TMA=False):
     """Replicate tile_size_fwd_sm90 from tile_size.h for 16-bit types (element_size=2).
@@ -1396,6 +1484,7 @@ def precompute_tree_metadata(
     )
 
     N = len(node_parent)
+    S = cu_node_lens[-1].item()
 
     result = {
         "node_ranges": node_ranges.to(device),
@@ -1406,6 +1495,55 @@ def precompute_tree_metadata(
         "max_depth": max_depth,
         "num_nodes": N,
     }
+
+    # Precompute forward paged-gather metadata: page_table, cu_seqlens,
+    # gather_idx for scratch pages, and pre-allocate K/V buffers.
+    # This is reused across all attention layers for the same tree topology.
+    cu = cu_node_lens.cpu().tolist()
+    par = node_parent.cpu().tolist()
+
+    # Compute per-node visible ranges (reuse already-computed node_ranges)
+    nr_cpu = node_ranges.cpu()
+    nnr_cpu = node_num_ranges.cpu()
+    all_ranges_list = []
+    for n in range(N):
+        nnr = nnr_cpu[n].item()
+        all_ranges_list.append([(nr_cpu[n, r, 0].item(), nr_cpu[n, r, 1].item())
+                                for r in range(nnr)])
+
+    # Build page_size=1 page_table: per-node, per visible K position → forest row index
+    cu_q_list = [0]
+    cu_k_list = [0]
+    page_table_rows = []
+    max_visible_k = 0
+    for n in range(N):
+        node_q_len = cu[n + 1] - cu[n]
+        if node_q_len == 0:
+            cu_q_list.append(cu_q_list[-1])
+            cu_k_list.append(cu_k_list[-1])
+            page_table_rows.append(torch.empty(0, dtype=torch.int32))
+            continue
+        idx_parts = []
+        total_k = 0
+        for (s, e) in all_ranges_list[n]:
+            idx_parts.append(torch.arange(s, e, dtype=torch.int32))
+            total_k += (e - s)
+        page_table_rows.append(torch.cat(idx_parts) if idx_parts else torch.empty(0, dtype=torch.int32))
+        max_visible_k = max(max_visible_k, total_k)
+        cu_q_list.append(cu_q_list[-1] + node_q_len)
+        cu_k_list.append(cu_k_list[-1] + total_k)
+
+    page_table_fwd = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
+    for n in range(N):
+        pt = page_table_rows[n]
+        if len(pt) > 0:
+            page_table_fwd[n, :len(pt)] = pt.to(device)
+
+    result["fwd_page_table"] = page_table_fwd
+    result["fwd_cu_seqlens_q"] = torch.tensor(cu_q_list, dtype=torch.int32, device=device)
+    result["fwd_cu_seqlens_k"] = torch.tensor(cu_k_list, dtype=torch.int32, device=device)
+    result["fwd_max_seqlen_q"] = max(cu_q_list[i + 1] - cu_q_list[i] for i in range(N))
+    result["fwd_max_seqlen_k"] = max(cu_k_list[i + 1] - cu_k_list[i] for i in range(N))
 
     # Also precompute backward metadata (different tile sizes)
     kBlockM_bwd, kBlockN_bwd = get_tile_size_bwd_sm90(headdim, headdim_v)
@@ -1460,6 +1598,11 @@ def flash_attn_tree_func(
     node_parent) to define a tree-structured causal mask instead of
     block-diagonal causal mask.
 
+    Implementation: for each node N, gathers the visible K/V positions (from
+    node_ranges[N]) into a contiguous logical sequence and calls
+    flash_attn_varlen_func(causal=True). This ensures the fp32 PV accumulation
+    order matches varlen exactly, giving bitwise-identical output.
+
     Args:
         q: Query tensor, shape [1, S, H, D]
         k: Key tensor, shape [1, S, H_kv, D]
@@ -1470,7 +1613,7 @@ def flash_attn_tree_func(
         softcap: Softcap value (default: 0.0, disabled)
         out: Optional pre-allocated output tensor
         tree_metadata: Optional precomputed metadata from precompute_tree_metadata().
-            When provided, skips expensive block_mask computation.
+            When provided, uses cached node_ranges to skip recomputation.
 
     Returns:
         out: [1, S, H, D_v]
@@ -1479,135 +1622,140 @@ def flash_attn_tree_func(
     q, k = maybe_contiguous(q), maybe_contiguous(k)
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
 
-    if tree_metadata is not None:
-        # Use precomputed metadata
-        node_ranges_gpu = tree_metadata["node_ranges"]
-        node_num_ranges_gpu = tree_metadata["node_num_ranges"]
-        token_to_node_gpu = tree_metadata["token_to_node"]
-        block_mask_gpu = tree_metadata["block_mask"]
-        q_block_n_range_gpu = tree_metadata["q_block_n_range"]
-        max_depth = tree_metadata["max_depth"]
-        N = tree_metadata["num_nodes"]
-    else:
-        # Compute metadata on the fly
-        headdim = q.shape[-1]
-        headdim_v = v.shape[-1]
-        kBlockM, kBlockN = get_tile_size_fwd_sm90(
-            headdim, headdim_v, is_causal=True, is_local=False
-        )
+    B, S, H, D = q.shape
+    H_kv = k.shape[2]
+    D_v = v.shape[3]
+    assert B == 1, "Tree attention requires batch_size=1"
 
-        node_ranges, node_num_ranges, max_depth = compute_node_attn_ranges(
-            cu_node_lens, node_parent
-        )
-        token_to_node = compute_token_to_node(cu_node_lens)
-        block_mask_tensor, q_block_n_range = compute_block_mask(
-            cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
-            kBlockM=kBlockM, kBlockN=kBlockN,
-        )
+    if softmax_scale is None:
+        softmax_scale = 1.0 / math.sqrt(D)
 
-        N = len(node_parent)
-
-        device = q.device
-        node_ranges_gpu = node_ranges.to(device)
-        node_num_ranges_gpu = node_num_ranges.to(device)
-        token_to_node_gpu = token_to_node.to(device)
-        block_mask_gpu = block_mask_tensor.to(device)
-        q_block_n_range_gpu = q_block_n_range.to(device)
-
-    # PackGQA: expand block_mask and q_block_n_range to packed m_block space.
-    # A packed m_block covers sequence positions [first_seq, last_seq], which may
-    # straddle two sequence m_blocks. We take conservative values:
-    #   block_mask: min (most restrictive — 0=skip < 1=elem < 3=causal < 2=full)
-    #   q_block_n_range: union of ranges (min of starts, max of ends)
-    num_heads = q.shape[2]
-    num_heads_k = k.shape[2]
-    if num_heads != num_heads_k:
-        qhead_per_khead = num_heads // num_heads_k
-        headdim = q.shape[-1]
-        headdim_v = v.shape[-1]
-        kBlockM, kBlockN = get_tile_size_fwd_sm90(
-            headdim, headdim_v, is_causal=True, is_local=False
-        )
-        S = q.shape[1]
-        num_seq_q_blocks = (S + kBlockM - 1) // kBlockM
-        num_packed_q_blocks = (S * qhead_per_khead + kBlockM - 1) // kBlockM
-        if num_packed_q_blocks > num_seq_q_blocks:
-            packed_idx = torch.arange(num_packed_q_blocks, device=block_mask_gpu.device)
-            first_seq_pos = (packed_idx * kBlockM) // qhead_per_khead
-            last_seq_pos = ((packed_idx + 1) * kBlockM - 1) // qhead_per_khead
-            last_seq_pos = last_seq_pos.clamp(max=S - 1)
-            seq_mb_first = (first_seq_pos // kBlockM).clamp(max=num_seq_q_blocks - 1)
-            seq_mb_last = (last_seq_pos // kBlockM).clamp(max=num_seq_q_blocks - 1)
-
-            bm_first = block_mask_gpu[seq_mb_first]  # [packed_Q, K]
-            bm_last = block_mask_gpu[seq_mb_last]     # [packed_Q, K]
-            # Conservative block_mask: use element-level mask (bm=1) when the two
-            # sequence m_blocks disagree, otherwise use the common value.
-            # bm priority: 0 (skip) is lowest, 2 (full) is highest for "how much work".
-            # But for correctness, if one says skip and other says element, we must do element.
-            straddles = (seq_mb_first != seq_mb_last).unsqueeze(1)
-            # When straddling: take max (more conservative = more work) for non-zero,
-            # but if either is 0, check if the other is also 0 to allow skip.
-            block_mask_gpu = torch.where(
-                straddles,
-                torch.maximum(bm_first, bm_last),  # conservative: more masking work
-                bm_first,  # same seq m_block, use directly
-            )
-
-            # q_block_n_range: union of ranges
-            range_first = q_block_n_range_gpu[seq_mb_first]  # [packed_Q, 2]
-            range_last = q_block_n_range_gpu[seq_mb_last]     # [packed_Q, 2]
-            q_block_n_range_gpu = torch.stack([
-                torch.minimum(range_first[:, 0], range_last[:, 0]),
-                torch.maximum(range_first[:, 1], range_last[:, 1]),
-            ], dim=1)
-
-    # Pad metadata to match scheduler's num_blocks_m.
-    # DynamicPersistentTileScheduler may assign m_block values up to num_blocks_m-1,
-    # which is computed as ceil_div(seqlen_q * qhead_per_khead, kBlockM) rounded up
-    # for cluster alignment. Padded rows have range [0,0) → early exit.
     device = q.device
-    S = q.shape[1]
-    headdim = q.shape[-1]
-    headdim_v = v.shape[-1]
-    kBlockM_fwd, _ = get_tile_size_fwd_sm90(
-        headdim, headdim_v, is_causal=True, is_local=False
-    )
-    if num_heads != num_heads_k:
-        qhead_per_khead = num_heads // num_heads_k
+    cu = cu_node_lens.cpu().tolist()
+    par = node_parent.cpu().tolist()
+    N = len(par)
+
+    # Compute per-node visible ranges (merged ancestor intervals).
+    # Reuse from tree_metadata if available; otherwise compute on the fly.
+    if tree_metadata is not None and "node_ranges" in tree_metadata:
+        nr_tensor = tree_metadata["node_ranges"].cpu()  # [N, max_depth, 2]
+        nnr_tensor = tree_metadata["node_num_ranges"].cpu()  # [N]
+        all_ranges = []
+        for n in range(N):
+            nnr = nnr_tensor[n].item()
+            ranges = [(nr_tensor[n, r, 0].item(), nr_tensor[n, r, 1].item())
+                      for r in range(nnr)]
+            all_ranges.append(ranges)
     else:
-        qhead_per_khead = 1
-    num_blocks_m_needed = (S * qhead_per_khead + kBlockM_fwd - 1) // kBlockM_fwd
+        all_ranges = []
+        for n in range(N):
+            intervals = []
+            cur = n
+            while cur != -1:
+                s, e = cu[cur], cu[cur + 1]
+                intervals.append((s, e))
+                cur = par[cur]
+            intervals.sort()
+            merged = [intervals[0]]
+            for s, e in intervals[1:]:
+                if s <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            all_ranges.append(merged)
 
-    current_m = q_block_n_range_gpu.shape[0]
-    if num_blocks_m_needed > current_m:
-        pad_m = num_blocks_m_needed - current_m
-        q_block_n_range_gpu = torch.cat([
-            q_block_n_range_gpu,
-            torch.zeros(pad_m, 2, dtype=torch.int32, device=device)
-        ], dim=0)
-        num_k = block_mask_gpu.shape[1]
-        block_mask_gpu = torch.cat([
-            block_mask_gpu,
-            torch.zeros(pad_m, num_k, dtype=torch.uint8, device=device)
-        ], dim=0)
+    # Strategy: varlen + paged KV with page_size=1 (cp.async per-row addressing).
+    #
+    # Each node N becomes a varlen "batch element" with:
+    #   - Q = node's own rows from the forest
+    #   - K/V accessed via page_table[N][pos] = forest_row (page_size=1)
+    #
+    # The kernel's PagedKVManager uses cp.async per-row loads to fetch K/V from
+    # the mapped forest positions. Zero prefix K/V replication.
+    #
+    # varlen(causal=True) with seqlen_k > seqlen_q uses right-aligned causal:
+    #   query i sees K[0 .. seqlen_k - seqlen_q + i]
+    # which matches tree semantics.
+    #
+    # When tree_metadata is provided (from precompute_tree_metadata), reuses
+    # precomputed page_table and cu_seqlens across all attention layers.
 
-    # Call C++ kernel
-    out_tensor, softmax_lse = flash_attn_3_gpu.fwd_tree(
-        q, k, v,
-        node_ranges_gpu,
-        node_num_ranges_gpu,
-        token_to_node_gpu,
-        block_mask_gpu,
-        q_block_n_range_gpu,
-        max_depth,
-        N,
-        out,
-        softmax_scale,
-        softcap,
+    if tree_metadata is not None and "fwd_page_table" in tree_metadata:
+        page_table_tensor = tree_metadata["fwd_page_table"]
+        cu_q = tree_metadata["fwd_cu_seqlens_q"]
+        cu_k = tree_metadata["fwd_cu_seqlens_k"]
+        max_q = tree_metadata["fwd_max_seqlen_q"]
+        max_k = tree_metadata["fwd_max_seqlen_k"]
+    else:
+        # Compute on the fly (single-use, no precompute_tree_metadata)
+        cu_q_list = [0]
+        cu_k_list = [0]
+        page_table_rows = []
+        max_visible_k = 0
+        for n in range(N):
+            node_q_len = cu[n + 1] - cu[n]
+            if node_q_len == 0:
+                cu_q_list.append(cu_q_list[-1])
+                cu_k_list.append(cu_k_list[-1])
+                page_table_rows.append(torch.empty(0, dtype=torch.int32))
+                continue
+            idx_parts = []
+            total_k = 0
+            for (s, e) in all_ranges[n]:
+                idx_parts.append(torch.arange(s, e, dtype=torch.int32))
+                total_k += (e - s)
+            page_table_rows.append(torch.cat(idx_parts) if idx_parts else torch.empty(0, dtype=torch.int32))
+            max_visible_k = max(max_visible_k, total_k)
+            cu_q_list.append(cu_q_list[-1] + node_q_len)
+            cu_k_list.append(cu_k_list[-1] + total_k)
+
+        page_table_tensor = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
+        for n in range(N):
+            pt = page_table_rows[n]
+            if len(pt) > 0:
+                page_table_tensor[n, :len(pt)] = pt.to(device)
+        cu_q = torch.tensor(cu_q_list, dtype=torch.int32, device=device)
+        cu_k = torch.tensor(cu_k_list, dtype=torch.int32, device=device)
+        max_q = max(cu_q_list[i + 1] - cu_q_list[i] for i in range(N))
+        max_k = max(cu_k_list[i + 1] - cu_k_list[i] for i in range(N))
+
+    # K/V: reshape for paged access with page_size=1.
+    # [1, S, H_kv, D] → [S, 1, H_kv, D] so page_size = K.size(1) = 1.
+    k_paged = k.squeeze(0).unsqueeze(1).contiguous()
+    v_paged = v.squeeze(0).unsqueeze(1).contiguous()
+
+    q_packed = q.squeeze(0)  # [S, H, D] — nodes contiguous in forest
+
+    out_flat, softmax_lse_flat, _, _ = _flash_attn_forward(
+        q_packed,
+        k_paged,           # [S, 1, H_kv, D]
+        v_paged,           # [S, 1, H_kv, D_v]
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        page_table=page_table_tensor,
+        softmax_scale=softmax_scale,
+        causal=True,
+        softcap=softcap,
     )
 
-    return out_tensor, softmax_lse
+    # Scatter back to forest layout [1, S, H, D_v]
+    # Q is packed per-node in forest order: [node0_Q, node1_Q, ..., nodeN_Q]
+    # which is just q[0, 0:S] since nodes are contiguous in the forest.
+    # So out_flat[i] corresponds to forest position i. No scatter needed!
+    if out is not None:
+        out_tensor = out
+        out_tensor[0] = out_flat
+    else:
+        out_tensor = out_flat.unsqueeze(0)
+
+    if softmax_lse_flat is not None:
+        lse_tensor = softmax_lse_flat.unsqueeze(0) if softmax_lse_flat.dim() == 2 else softmax_lse_flat
+    else:
+        lse_tensor = torch.full((1, H, S), float('-inf'), device=device, dtype=torch.float32)
+
+    return out_tensor, lse_tensor
 
 
 def get_tile_size_bwd_sm90(headdim, headdim_v=None, is_causal=False, is_local=False, softcap=0.0):

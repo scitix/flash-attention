@@ -820,8 +820,10 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         CHECK_DEVICE(cu_seqlens_k); CHECK_CONTIGUOUS(cu_seqlens_k);
         STD_TORCH_CHECK(cu_seqlens_k.scalar_type() == torch::headeronly::ScalarType::Int, "cu_seqlens_k must have dtype torch.int32");
         STD_TORCH_CHECK(max_seqlen_k_.has_value(), "max_seqlen_k must be provided if cu_seqlens_k is provided");
-        STD_TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then page table is not supported");
-        STD_TORCH_CHECK(!kv_batch_idx_.has_value(), "If cu_seqlens_k is passed in, then page table is not supported");
+        // Allow varlen + paged KV for tree attention gather (page_size=1, each
+        // page is a single token, page_table encodes logical→physical mapping).
+        // STD_TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then page table is not supported");
+        STD_TORCH_CHECK(!kv_batch_idx_.has_value(), "If cu_seqlens_k is passed in, then kv_batch_idx is not supported");
     }
 
     const int batch_size = !is_varlen_q ? q.size(0) : cu_seqlens_q.size(0) - 1;
@@ -989,6 +991,12 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     if (paged_KV) {
         params.page_table = static_cast<int*>(page_table.data_ptr());
         params.page_table_batch_stride = page_table.stride(0);
+        // For varlen + paged KV (tree gather): k_batch_stride serves as the
+        // page stride in PagedKVManager. It's normally set when cu_seqlens_k
+        // is absent, but with varlen + paged we need both cu_seqlens_k (for
+        // per-sequence K lengths) AND k_batch_stride (for page addressing).
+        params.k_batch_stride = k.stride(0);
+        params.v_batch_stride = v.stride(0);
     }
     params.page_size = page_size;
     params.num_pages = num_pages;
@@ -1876,6 +1884,18 @@ mha_fwd_tree(Tensor q,            // (1, S, H, D)
     // sequence positions via qhead_per_khead_divmod for token_to_node lookup.
     // Must match Python-side decision to expand metadata.
     params.pack_gqa = num_heads != num_heads_k;
+    // Tree attention silently produced wrong output when GQA was used with a
+    // build that had FLASHATTENTION_DISABLE_PACKGQA=TRUE: the python side
+    // expanded block_mask / q_block_n_range into packed (seqlen *
+    // qhead_per_khead) m-block space, but PACKGQA_SWITCH (static_switch.h)
+    // hard-codes PackGQA=false in such builds, so the kernel iterated those
+    // metadata arrays in sequence-only m-block space, indexing the wrong
+    // rows. Mirror the varlen mha_fwd guard at flash_api_stable.cpp:1225 so
+    // this hard-errors instead of returning garbage.
+    #ifdef FLASHATTENTION_DISABLE_PACKGQA
+    STD_TORCH_CHECK(!params.pack_gqa, "This flash attention build does not support pack_gqa for tree attention. "
+                                      "Rebuild flash_attn_3 without FLASH_ATTENTION_DISABLE_PACKGQA=TRUE to use tree attention with GQA/MQA (num_heads != num_heads_k).");
+    #endif
 
     params.p_dropout = 1.0f;
     params.p_dropout_in_uint8_t = 255;
