@@ -1803,6 +1803,18 @@ mha_fwd_tree(at::Tensor q,            // (1, S, H, D)
 
     params.num_splits = 1;
     params.pack_gqa = num_heads != num_heads_k;
+    // Tree attention silently produced wrong output when GQA was used with a
+    // build that had FLASHATTENTION_DISABLE_PACKGQA=TRUE: the python side
+    // expanded block_mask / q_block_n_range into packed (seqlen *
+    // qhead_per_khead) m-block space, but PACKGQA_SWITCH (static_switch.h)
+    // hard-codes PackGQA=false in such builds, so the kernel iterated those
+    // metadata arrays in sequence-only m-block space, indexing the wrong
+    // rows. Mirror the varlen mha_fwd guard at flash_api.cpp:1170-1172 so
+    // this hard-errors instead of returning garbage.
+    #ifdef FLASHATTENTION_DISABLE_PACKGQA
+    TORCH_CHECK(!params.pack_gqa, "This flash attention build does not support pack_gqa for tree attention. "
+                                  "Rebuild flash_attn_3 without FLASH_ATTENTION_DISABLE_PACKGQA=TRUE to use tree attention with GQA/MQA (num_heads != num_heads_k).");
+    #endif
     params.arch = dprops->major * 10 + dprops->minor;
     params.num_sm = dprops->multiProcessorCount;
 
