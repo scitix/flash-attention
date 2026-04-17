@@ -16,6 +16,10 @@ import torch.nn.functional as F
 from flash_attn_interface import (
     flash_attn_tree_func, flash_attn_tree_bwd_func, flash_attn_varlen_func,
     precompute_tree_metadata,
+    compute_block_mask, compute_n_block_m_range, compute_n_block_nomask_range,
+    compute_node_attn_ranges, compute_token_to_node,
+    get_tile_size_bwd_sm90,
+    validate_tree_topology,
 )
 
 
@@ -84,6 +88,50 @@ def make_wide_fanout(S: int, fan: int = 4):
         cu.append(cu[-1] + l)
     cu_node_lens = torch.tensor(cu, dtype=torch.int32)
     node_parent = torch.tensor([-1] + [0] * fan, dtype=torch.int32)
+    return cu_node_lens, node_parent
+
+
+def make_interleaved_subtree(S: int):
+    """Pathological topology where a sibling subtree is packed *between* two
+    leaves of another subtree in the forest, triggering non-contiguous bm==2
+    patterns in the backward block_mask.
+
+    Tree structure (parents = [-1, 0, 1, 0, 3, 1]):
+        0 (root)
+        ├── 1 (A-prefix)
+        │   ├── 2 (A-leaf1)         <-- packed at idx 2
+        │   └── 5 (A-leaf2)         <-- packed at idx 5, AFTER node#3,4
+        └── 3 (B-prefix)            <-- packed at idx 3 BETWEEN A's leaves
+            └── 4 (B-leaf)          <-- packed at idx 4
+
+    For any K-block inside node#1's own range [R, R+A):
+        - nodes {1, 2, 5} see it (subtree of #1)
+        - nodes {0, 3, 4} do not
+    So the per-m_block bm pattern is:
+        m in node#0:    bm=0
+        m in node#1,2:  bm=2 (or 3 at causal boundary)
+        m in node#3,4:  bm=0
+        m in node#5:    bm=2      <-- NON-CONTIGUOUS 2-run!
+
+    This mirrors the slime-trainer 3-sid pathological packing where a
+    sibling sid's subtree is sandwiched between two sibling subtrees of the
+    first sid. Regression for FA3_TREE_BWD_KERNEL_BUG_REPORT (2026-04-17).
+    """
+    # Length split: give each of the 6 nodes a meaningful share so that
+    # node#1's own range spans ≥1 full K-block (kBlockN=128 for hdim=128 bwd).
+    root_len = max(S // 8, 1)
+    a_prefix_len = max(S // 6, 1)
+    a_leaf1_len = max(S // 5, 1)
+    b_prefix_len = max(S // 8, 1)
+    b_leaf_len = max(S // 6, 1)
+    total_so_far = root_len + a_prefix_len + a_leaf1_len + b_prefix_len + b_leaf_len
+    a_leaf2_len = max(S - total_so_far, 1)
+    lens = [root_len, a_prefix_len, a_leaf1_len, b_prefix_len, b_leaf_len, a_leaf2_len]
+    cu = [0]
+    for l in lens:
+        cu.append(cu[-1] + l)
+    cu_node_lens = torch.tensor(cu, dtype=torch.int32)
+    node_parent = torch.tensor([-1, 0, 1, 0, 3, 1], dtype=torch.int32)
     return cu_node_lens, node_parent
 
 
@@ -235,12 +283,106 @@ TOPOLOGY_FACTORIES = {
     "binary": make_binary_tree,
     "deep_chain": make_deep_chain,
     "wide_fanout": make_wide_fanout,
+    "interleaved_subtree": make_interleaved_subtree,
 }
 
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+def test_validate_tree_topology_accepts_legal_inputs():
+    """Every topology in TOPOLOGY_FACTORIES must pass validation unchanged."""
+    for name, factory in TOPOLOGY_FACTORIES.items():
+        cu, par = factory(512)
+        validate_tree_topology(cu, par)  # should not raise
+
+
+def test_validate_tree_topology_rejects_malformed_inputs():
+    """Each illegal-input category must be rejected with a clear ValueError.
+
+    These are the exact failure modes that would otherwise silently corrupt
+    gradients or hang (cycle → infinite loop in compute_node_attn_ranges).
+    """
+    # Shape mismatch
+    with pytest.raises(ValueError, match="must equal node_parent length"):
+        validate_tree_topology(
+            torch.tensor([0, 10, 20], dtype=torch.int32),
+            torch.tensor([-1, 0, 1], dtype=torch.int32),  # len 3, needs cu len 4
+        )
+    # cu_node_lens[0] != 0
+    with pytest.raises(ValueError, match=r"cu_node_lens\[0\] must be 0"):
+        validate_tree_topology(
+            torch.tensor([5, 10], dtype=torch.int32),
+            torch.tensor([-1], dtype=torch.int32),
+        )
+    # Non-monotonic cu_node_lens
+    with pytest.raises(ValueError, match="non-decreasing"):
+        validate_tree_topology(
+            torch.tensor([0, 20, 10], dtype=torch.int32),
+            torch.tensor([-1, 0], dtype=torch.int32),
+        )
+    # Out-of-range parent
+    with pytest.raises(ValueError, match="out of range"):
+        validate_tree_topology(
+            torch.tensor([0, 10, 20], dtype=torch.int32),
+            torch.tensor([-1, 5], dtype=torch.int32),  # parent=5 but N=2
+        )
+    # Self-loop
+    with pytest.raises(ValueError, match="self-loop"):
+        validate_tree_topology(
+            torch.tensor([0, 10, 20], dtype=torch.int32),
+            torch.tensor([-1, 1], dtype=torch.int32),
+        )
+    # No root
+    with pytest.raises(ValueError, match="no root"):
+        validate_tree_topology(
+            torch.tensor([0, 10, 20], dtype=torch.int32),
+            torch.tensor([1, 0], dtype=torch.int32),  # mutual reference, no -1
+        )
+    # Cycle
+    with pytest.raises(ValueError, match="cycle"):
+        validate_tree_topology(
+            torch.tensor([0, 10, 20, 30], dtype=torch.int32),
+            torch.tensor([-1, 2, 1], dtype=torch.int32),  # 1 ↔ 2
+        )
+
+
+@pytest.mark.parametrize("topology", list(TOPOLOGY_FACTORIES.keys()))
+@pytest.mark.parametrize("seqlen", [512, 1536])
+def test_tree_bwd_nomask_range_is_strictly_contiguous(seqlen, topology):
+    """Phase 2 of the tree backward hard-codes current_bm=2 across
+    [nomask_start, nomask_end), so that interval MUST contain only bm==2
+    blocks. A stale version of compute_n_block_nomask_range returned
+    [first_2, last_2+1) without checking the interior, which silently leaked
+    invisible K-token gradients when a sibling subtree was packed between two
+    branches of another subtree (pathological 3-sid topology, see
+    FA3_TREE_BWD_KERNEL_BUG_REPORT.md, 2026-04-17).
+    """
+    cu_node_lens, node_parent = TOPOLOGY_FACTORIES[topology](seqlen)
+    node_ranges, node_num_ranges, _ = compute_node_attn_ranges(cu_node_lens, node_parent)
+    token_to_node = compute_token_to_node(cu_node_lens)
+    kBlockM, kBlockN = get_tile_size_bwd_sm90(headdim=128)
+    block_mask, _ = compute_block_mask(
+        cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
+        kBlockM=kBlockM, kBlockN=kBlockN,
+    )
+    S = int(cu_node_lens[-1].item())
+    num_q_blocks = (S + kBlockM - 1) // kBlockM
+    num_k_blocks = (S + kBlockN - 1) // kBlockN
+    m_range = compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks)
+    nomask = compute_n_block_nomask_range(block_mask, m_range, num_k_blocks)
+    for n in range(num_k_blocks):
+        s = int(nomask[n, 0].item())
+        e = int(nomask[n, 1].item())
+        if s < e:
+            interior = block_mask[s:e, n].tolist()
+            non_two = [(s + i, v) for i, v in enumerate(interior) if v != 2]
+            assert not non_two, (
+                f"[{topology} S={S}] n_block={n}: nomask range [{s},{e}) contains "
+                f"non-bm==2 entries {non_two[:5]} — Phase 2 would skip mask on these"
+            )
+
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("topology", ["single_node", "binary", "deep_chain", "wide_fanout"])
@@ -997,8 +1139,11 @@ def test_flash_attn_tree_fwd_vs_varlen(seqlen, topology, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("topology", ["single_node", "binary", "deep_chain", "wide_fanout"])
-@pytest.mark.parametrize("seqlen", [128, 512])
+@pytest.mark.parametrize(
+    "topology",
+    ["single_node", "binary", "deep_chain", "wide_fanout", "interleaved_subtree"],
+)
+@pytest.mark.parametrize("seqlen", [128, 512, 1536])
 def test_flash_attn_tree_bwd_vs_varlen(seqlen, topology, dtype):
     """Tree attention backward should match varlen causal backward with prefix grad accumulation.
 
@@ -1215,10 +1360,12 @@ def test_flash_attn_tree_bwd_vs_varlen_abmin(dtype):
     print(f"    dv: max={dv_B.max().item():.6f} mean={dv_B.mean().item():.6f} "
           f"nonzero_frac={(dv_B > 0).float().mean().item():.4f}")
 
-    # Forward comparison for reference
-    out_fwd_diff_B = (out_tree[0, s_B:e_B].float() - out_vl[cu_seqlens[1].item():cu_seqlens[2].item()].float()).abs()
-    # Note: out_vl leaf_B corresponds to the second branch in the expanded varlen
-    # We need to find the right branch for leaf_B
+    # Forward comparison for reference. The right varlen slice is *leaf_B's own*
+    # tokens, which live at [vl_start + prefix_len, vl_end) inside its branch —
+    # the leading 727 tokens of the branch are the replicated root prefix and
+    # must be skipped. An earlier version of this test sliced the whole branch
+    # [cu_seqlens[1]:cu_seqlens[2]], which produced a 9467-row tensor that
+    # didn't match tree's 8740-row leaf_B and crashed with a shape mismatch.
     for b_idx, (leaf_id, indices) in enumerate(branches):
         if leaf_id == 2:  # leaf_B is node 2
             vl_start = cu_seqlens[b_idx].item()

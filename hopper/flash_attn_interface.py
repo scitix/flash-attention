@@ -1151,6 +1151,73 @@ def get_scheduler_metadata(
 # =============================================================================
 
 
+def validate_tree_topology(
+    cu_node_lens: torch.Tensor,  # [N+1], int32
+    node_parent: torch.Tensor,   # [N], int32
+) -> None:
+    """Cheap host-side sanity checks for the tree-attention contract.
+
+    What a *legal* input is:
+      - cu_node_lens.shape == [N+1], monotonically non-decreasing, cu[0] == 0
+      - node_parent.shape == [N], entries in {-1} ∪ [0, N)
+      - parent chain from any node terminates at -1 (no cycles, no self-loops)
+      - node ID ordering is NOT constrained — callers may pack nodes in any
+        order that respects their sid-contiguity / trie layout (the kernel
+        tolerates interleaved sibling subtrees; see compute_n_block_nomask_range)
+
+    Fails fast with a clear error. Runs in O(N), called once per
+    precompute_tree_metadata / on-the-fly fallback; negligible vs the kernel.
+    """
+    if cu_node_lens.dim() != 1:
+        raise ValueError(f"cu_node_lens must be 1-D, got shape {tuple(cu_node_lens.shape)}")
+    if node_parent.dim() != 1:
+        raise ValueError(f"node_parent must be 1-D, got shape {tuple(node_parent.shape)}")
+    N = node_parent.shape[0]
+    if cu_node_lens.shape[0] != N + 1:
+        raise ValueError(
+            f"cu_node_lens length {cu_node_lens.shape[0]} must equal node_parent length {N} + 1"
+        )
+    if N == 0:
+        return  # empty forest is vacuously valid
+
+    cu = cu_node_lens.detach().cpu().tolist()
+    par = node_parent.detach().cpu().tolist()
+
+    if cu[0] != 0:
+        raise ValueError(f"cu_node_lens[0] must be 0, got {cu[0]}")
+    for i in range(N):
+        if cu[i + 1] < cu[i]:
+            raise ValueError(
+                f"cu_node_lens must be non-decreasing: cu[{i+1}]={cu[i+1]} < cu[{i}]={cu[i]}"
+            )
+
+    has_root = False
+    for i, p in enumerate(par):
+        if p == -1:
+            has_root = True
+        elif not (0 <= p < N):
+            raise ValueError(
+                f"node_parent[{i}]={p} out of range; must be -1 or in [0, {N})"
+            )
+        elif p == i:
+            raise ValueError(f"node_parent[{i}]={p} is a self-loop")
+    if not has_root:
+        raise ValueError("node_parent has no root (no entry == -1); forest must have ≥1 root")
+
+    # Cycle detection: parent chain from any node must terminate at -1 within N steps.
+    for i in range(N):
+        cur = i
+        for _ in range(N + 1):
+            if cur == -1:
+                break
+            cur = par[cur]
+        else:
+            raise ValueError(
+                f"node_parent has a cycle reachable from node {i} "
+                f"(chain did not reach -1 in {N} steps)"
+            )
+
+
 def compute_node_attn_ranges(
     cu_node_lens: torch.Tensor,  # [N+1], int32
     node_parent: torch.Tensor,   # [N], int32
@@ -1470,6 +1537,8 @@ def precompute_tree_metadata(
     if device is None:
         device = torch.device("cuda")
 
+    validate_tree_topology(cu_node_lens, node_parent)
+
     kBlockM, kBlockN = get_tile_size_fwd_sm90(
         headdim, headdim_v, is_causal=True, is_local=False
     )
@@ -1555,23 +1624,14 @@ def precompute_tree_metadata(
     num_q_blocks_bwd = (S + kBlockM_bwd - 1) // kBlockM_bwd
     num_k_blocks_bwd = (S + kBlockN_bwd - 1) // kBlockN_bwd
     n_block_m_range = compute_n_block_m_range(block_mask_bwd, num_q_blocks_bwd, num_k_blocks_bwd)
-    # Precompute per-n_block contiguous no-mask (bm==2) range for backward.
-    # Packed after n_block_m_range as [num_n_blocks, 4] to pass via single tensor.
-    n_block_nomask_range = torch.empty_like(n_block_m_range)
-    for n in range(num_k_blocks_bwd):
-        m_min = n_block_m_range[n, 0].item()
-        m_max = n_block_m_range[n, 1].item()
-        nomask_start, nomask_end = m_max, m_max
-        for m in range(m_min, m_max):
-            if block_mask_bwd[m, n].item() == 2:
-                nomask_start = m
-                break
-        for m in range(m_max - 1, nomask_start - 1, -1):
-            if block_mask_bwd[m, n].item() == 2:
-                nomask_end = m + 1
-                break
-        n_block_nomask_range[n, 0] = nomask_start
-        n_block_nomask_range[n, 1] = nomask_end
+    # Per-n_block *strictly contiguous* no-mask (bm==2) range for backward's Phase 2.
+    # Phase 2 hard-codes current_bm=2 and skips block_mask lookup, so the range must
+    # contain ONLY bm==2 blocks. Pick the longest contiguous bm==2 run per n_block;
+    # bm==2 blocks outside that run fall back to Phase 1/3 (correct but with the per-
+    # iteration block_mask load). Packed after n_block_m_range as [num_n_blocks, 4].
+    n_block_nomask_range = compute_n_block_nomask_range(
+        block_mask_bwd, n_block_m_range, num_k_blocks_bwd
+    )
     # Pack [m_range (N,2), nomask_range (N,2)] along dim=0 → (2N, 2).
     # C++ offsets pointer by N*2 ints to access the nomask_range half.
     n_block_m_range_packed = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
@@ -1647,6 +1707,7 @@ def flash_attn_tree_func(
                       for r in range(nnr)]
             all_ranges.append(ranges)
     else:
+        validate_tree_topology(cu_node_lens, node_parent)
         all_ranges = []
         for n in range(N):
             intervals = []
@@ -1827,6 +1888,64 @@ def compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks):
     return n_block_m_range
 
 
+def compute_n_block_nomask_range(block_mask, n_block_m_range, num_k_blocks):
+    """Longest *strictly contiguous* bm==2 run per K-block.
+
+    The backward kernel's Phase-2 bulk loop hard-codes current_bm=2 and skips
+    the block_mask lookup, so any non-bm==2 block inside this range is treated
+    as unmasked — which silently leaks attention contributions from invisible
+    K tokens (bm==1) or does wasted compute on skip blocks (bm==0). To stay
+    correct, the range must contain ONLY bm==2.
+
+    Non-contiguous bm==2 patterns (e.g. 2...2, 1...1, 2...2) arise when a
+    sibling subtree is packed between two subtrees that both share visibility
+    of a K-block. Remaining bm==2 blocks outside the chosen run fall back to
+    Phase 1/3 which reads block_mask per iteration (correct, slightly slower).
+
+    Args:
+        block_mask: [num_q_blocks, num_k_blocks], uint8
+        n_block_m_range: [num_k_blocks, 2], int32 — [m_min, m_max) per K-block
+        num_k_blocks: int
+
+    Returns:
+        n_block_nomask_range: [num_k_blocks, 2], int32 — [start, end) of the
+            longest contiguous bm==2 run within [m_min, m_max). If no bm==2
+            block exists, returns [m_max, m_max) (empty range).
+    """
+    n_block_nomask_range = torch.empty_like(n_block_m_range)
+    for n in range(num_k_blocks):
+        m_min = int(n_block_m_range[n, 0].item())
+        m_max = int(n_block_m_range[n, 1].item())
+        best_start = m_max
+        best_len = 0
+        run_start = -1
+        for m in range(m_min, m_max + 1):
+            is_two = m < m_max and int(block_mask[m, n].item()) == 2
+            if is_two:
+                if run_start < 0:
+                    run_start = m
+            else:
+                if run_start >= 0:
+                    run_len = m - run_start
+                    if run_len > best_len:
+                        best_len = run_len
+                        best_start = run_start
+                    run_start = -1
+        n_block_nomask_range[n, 0] = best_start
+        n_block_nomask_range[n, 1] = best_start + best_len
+        # Defensive: the kernel's Phase-2 correctness depends on this invariant.
+        # Cheap (O(best_len) per K-block), and catches any future regression in
+        # the loop above before it becomes a silent-huge-dq bug again.
+        if best_len > 0:
+            seg = block_mask[best_start : best_start + best_len, n]
+            if bool((seg != 2).any().item()):
+                raise AssertionError(
+                    f"compute_n_block_nomask_range invariant violated at n_block={n}: "
+                    f"selected run [{best_start},{best_start + best_len}) contains non-bm==2 entries"
+                )
+    return n_block_nomask_range
+
+
 def flash_attn_tree_bwd_func(
     dout: torch.Tensor,                 # [1, S, H, D_v]
     q: torch.Tensor,                    # [1, S, H, D]
@@ -1878,6 +1997,8 @@ def flash_attn_tree_bwd_func(
         max_depth = tree_metadata["max_depth"]
         N = tree_metadata["num_nodes"]
     else:
+        validate_tree_topology(cu_node_lens, node_parent)
+
         # Backward tile sizes (tree = non-causal, non-local)
         kBlockM, kBlockN = get_tile_size_bwd_sm90(headdim, headdim_v)
 
@@ -1898,23 +2019,9 @@ def flash_attn_tree_bwd_func(
         num_q_blocks = (S + kBlockM - 1) // kBlockM
         num_k_blocks = (S + kBlockN - 1) // kBlockN
         n_block_m_range = compute_n_block_m_range(block_mask_tensor, num_q_blocks, num_k_blocks)
-
-        # Compute and pack nomask range (same logic as in precompute_tree_metadata)
-        n_block_nomask_range = torch.empty_like(n_block_m_range)
-        for n in range(num_k_blocks):
-            m_min = n_block_m_range[n, 0].item()
-            m_max = n_block_m_range[n, 1].item()
-            nomask_start, nomask_end = m_max, m_max
-            for m in range(m_min, m_max):
-                if block_mask_tensor[m, n].item() == 2:
-                    nomask_start = m
-                    break
-            for m in range(m_max - 1, nomask_start - 1, -1):
-                if block_mask_tensor[m, n].item() == 2:
-                    nomask_end = m + 1
-                    break
-            n_block_nomask_range[n, 0] = nomask_start
-            n_block_nomask_range[n, 1] = nomask_end
+        n_block_nomask_range = compute_n_block_nomask_range(
+            block_mask_tensor, n_block_m_range, num_k_blocks
+        )
         n_block_m_range = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
 
         N = len(node_parent)
