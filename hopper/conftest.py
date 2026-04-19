@@ -39,3 +39,36 @@ def _force_stdlib_profile():
 
 
 _force_stdlib_profile()
+
+
+# -----------------------------------------------------------------------------
+# Tree-attention test markers
+# -----------------------------------------------------------------------------
+#
+# Four markers partition test_flash_attn_tree.py:
+#
+#   metadata               — unit tests for the precompute helpers
+#                            (validate_tree_topology, compute_node_attn_ranges,
+#                            compute_n_block_nomask_range ...)
+#   contract               — tree-vs-varlen and tree-vs-fp32-ref precision
+#                            contract on hand-crafted topologies; the bulk
+#                            of the suite
+#   downstream_regression  — tests that load a .pt / .json capture from
+#                            tree_test_utils.DOWNSTREAM_FIXTURE_INDEX. Each
+#                            one is a regression for a specific reported bug,
+#                            with a linked bug report + fix commit.
+#   fuzz                   — random-legal-trie parametrized across N seeds;
+#                            catches bugs in shapes the hand-crafted
+#                            topologies miss.
+#
+# Select with e.g.:  pytest -m downstream_regression
+#                    pytest -m "not fuzz"   (for CI without the fuzz budget)
+
+def pytest_configure(config):
+    for mark, desc in [
+        ("metadata", "unit tests for precompute_tree_metadata helpers"),
+        ("contract", "tree-vs-varlen / tree-vs-fp32-ref precision contract"),
+        ("downstream_regression", "regression tests for reported downstream bugs"),
+        ("fuzz", "random-legal-trie parametric fuzz"),
+    ]:
+        config.addinivalue_line("markers", f"{mark}: {desc}")
