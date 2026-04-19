@@ -1165,14 +1165,14 @@ def validate_tree_topology(
         order that respects their sid-contiguity / trie layout (the kernel
         tolerates interleaved sibling subtrees; see compute_n_block_nomask_range)
 
-    Fails fast with a clear error. Runs in O(N), called once per
-    precompute_tree_metadata / on-the-fly fallback; negligible vs the kernel.
+    Vectorized: all checks run on the input device; the only host-side syncs
+    are the per-check Python bool() probes, each O(1).
     """
     if cu_node_lens.dim() != 1:
         raise ValueError(f"cu_node_lens must be 1-D, got shape {tuple(cu_node_lens.shape)}")
     if node_parent.dim() != 1:
         raise ValueError(f"node_parent must be 1-D, got shape {tuple(node_parent.shape)}")
-    N = node_parent.shape[0]
+    N = int(node_parent.shape[0])
     if cu_node_lens.shape[0] != N + 1:
         raise ValueError(
             f"cu_node_lens length {cu_node_lens.shape[0]} must equal node_parent length {N} + 1"
@@ -1180,42 +1180,62 @@ def validate_tree_topology(
     if N == 0:
         return  # empty forest is vacuously valid
 
-    cu = cu_node_lens.detach().cpu().tolist()
-    par = node_parent.detach().cpu().tolist()
+    device = node_parent.device
+    par = node_parent.to(torch.int64)
+    cu = cu_node_lens.to(torch.int64)
 
-    if cu[0] != 0:
-        raise ValueError(f"cu_node_lens[0] must be 0, got {cu[0]}")
-    for i in range(N):
-        if cu[i + 1] < cu[i]:
-            raise ValueError(
-                f"cu_node_lens must be non-decreasing: cu[{i+1}]={cu[i+1]} < cu[{i}]={cu[i]}"
-            )
+    # cu[0] must be 0
+    cu0 = int(cu[0].item())
+    if cu0 != 0:
+        raise ValueError(f"cu_node_lens[0] must be 0, got {cu0}")
 
-    has_root = False
-    for i, p in enumerate(par):
-        if p == -1:
-            has_root = True
-        elif not (0 <= p < N):
-            raise ValueError(
-                f"node_parent[{i}]={p} out of range; must be -1 or in [0, {N})"
-            )
-        elif p == i:
-            raise ValueError(f"node_parent[{i}]={p} is a self-loop")
-    if not has_root:
+    # Non-decreasing cu_node_lens
+    diff = cu[1:] - cu[:-1]  # [N]
+    neg = diff < 0
+    if bool(neg.any().item()):
+        i = int(neg.to(torch.int64).argmax().item())
+        raise ValueError(
+            f"cu_node_lens must be non-decreasing: "
+            f"cu[{i+1}]={int(cu[i+1].item())} < cu[{i}]={int(cu[i].item())}"
+        )
+
+    # Self-loop: par[i] == i
+    arange = torch.arange(N, dtype=torch.int64, device=device)
+    self_loop = par == arange
+    if bool(self_loop.any().item()):
+        i = int(self_loop.to(torch.int64).argmax().item())
+        raise ValueError(f"node_parent[{i}]={int(par[i].item())} is a self-loop")
+
+    # Parent range: in {-1} ∪ [0, N)
+    oob = (par < -1) | (par >= N)
+    if bool(oob.any().item()):
+        i = int(oob.to(torch.int64).argmax().item())
+        raise ValueError(
+            f"node_parent[{i}]={int(par[i].item())} out of range; must be -1 or in [0, {N})"
+        )
+
+    # At least one root
+    if not bool((par == -1).any().item()):
         raise ValueError("node_parent has no root (no entry == -1); forest must have ≥1 root")
 
-    # Cycle detection: parent chain from any node must terminate at -1 within N steps.
-    for i in range(N):
-        cur = i
-        for _ in range(N + 1):
-            if cur == -1:
-                break
-            cur = par[cur]
-        else:
-            raise ValueError(
-                f"node_parent has a cycle reachable from node {i} "
-                f"(chain did not reach -1 in {N} steps)"
-            )
+    # Cycle detection: walk the parent chain in lockstep; after at most N steps every
+    # node's chain must have reached -1. If any chain is still alive after N steps,
+    # there is a cycle reachable from that node. Each step is one GPU op + one sync.
+    current = par.clone()
+    for _ in range(N):
+        alive = current >= 0
+        if not bool(alive.any().item()):
+            return  # all chains terminated
+        safe_cur = torch.where(alive, current, torch.zeros_like(current))
+        current = torch.where(alive, par[safe_cur], torch.full_like(current, -1))
+
+    stuck = (current >= 0)
+    if bool(stuck.any().item()):
+        i = int(stuck.to(torch.int64).argmax().item())
+        raise ValueError(
+            f"node_parent has a cycle reachable from node {i} "
+            f"(chain did not reach -1 in {N} steps)"
+        )
 
 
 def compute_node_attn_ranges(
@@ -1224,44 +1244,126 @@ def compute_node_attn_ranges(
 ) -> Tuple[torch.Tensor, torch.Tensor, int]:
     """Precompute per-node visible token ranges from TreeTopology.
 
+    Vectorized on the input device. Walks the parent chain level-by-level
+    (max_tree_depth rounds, each one parallel op + one sync for early exit),
+    then sorts ancestor intervals per node and merges adjacent ones via a
+    short sequential scan across the (small) depth axis.
+
     Returns:
         node_ranges: [N, max_depth, 2], int32 — merged visible intervals per node
         node_num_ranges: [N], int32 — number of valid intervals per node
         max_depth: int — maximum number of intervals across all nodes
     """
-    N = len(node_parent)
-    cu = cu_node_lens.cpu().tolist()
-    par = node_parent.cpu().tolist()
+    device = cu_node_lens.device
+    N = int(node_parent.shape[0])
+    if N == 0:
+        return (
+            torch.zeros(0, 1, 2, dtype=torch.int32, device=device),
+            torch.zeros(0, dtype=torch.int32, device=device),
+            0,
+        )
 
-    max_depth = 0
-    ancestors_list = []
-    for n in range(N):
-        intervals = []
-        cur = n
-        while cur != -1:
-            s, e = cu[cur], cu[cur + 1]
-            intervals.append((s, e))
-            cur = par[cur]
-        intervals.sort()
-        # Merge adjacent/overlapping intervals
-        merged = [intervals[0]]
-        for s, e in intervals[1:]:
-            if s <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-            else:
-                merged.append((s, e))
-        ancestors_list.append(merged)
-        max_depth = max(max_depth, len(merged))
+    par = node_parent.to(torch.int64)
+    cu_i64 = cu_node_lens.to(torch.int64)
 
-    node_ranges = torch.zeros(N, max_depth, 2, dtype=torch.int32)
-    node_num_ranges = torch.zeros(N, dtype=torch.int32)
-    for n, merged in enumerate(ancestors_list):
-        node_num_ranges[n] = len(merged)
-        for r, (s, e) in enumerate(merged):
-            node_ranges[n, r, 0] = s
-            node_ranges[n, r, 1] = e
+    # Level-by-level parent-chain walk. Column d holds the ancestor of each node
+    # at depth d (self at d=0). When the chain has terminated for some node, the
+    # value is -1. We stop as soon as all nodes are at -1.
+    anc_cols: List[torch.Tensor] = [torch.arange(N, dtype=torch.int64, device=device)]
+    current = anc_cols[0]
+    for _ in range(N):  # cap: tree depth ≤ N by construction
+        alive = current >= 0
+        if not bool(alive.any().item()):
+            break
+        safe_cur = torch.where(alive, current, torch.zeros_like(current))
+        nxt = torch.where(alive, par[safe_cur], torch.full_like(current, -1))
+        anc_cols.append(nxt)
+        current = nxt
 
-    return node_ranges, node_num_ranges, max_depth
+    # Drop the trailing all-(-1) column if present.
+    if (anc_cols[-1] == -1).all().item():
+        anc_cols.pop()
+    if not anc_cols:  # should never happen since col 0 is always valid
+        anc_cols.append(torch.arange(N, dtype=torch.int64, device=device))
+    anc_stack = torch.stack(anc_cols, dim=1)  # [N, D]
+    D = int(anc_stack.shape[1])
+
+    # Gather (start, end) for each ancestor; use INF sentinel for the -1 slots so
+    # they sort to the end and can be masked out by a single `< INF` comparison.
+    S_total = int(cu_i64[-1].item())
+    INF = S_total + 1
+    safe_anc = torch.where(anc_stack >= 0, anc_stack, torch.zeros_like(anc_stack))
+    starts = cu_i64[safe_anc]
+    ends = cu_i64[safe_anc + 1]
+    invalid = anc_stack < 0
+    if invalid.any().item():
+        starts = torch.where(invalid, torch.full_like(starts, INF), starts)
+        ends = torch.where(invalid, torch.full_like(ends, INF), ends)
+
+    sorted_starts, sort_idx = starts.sort(dim=1)  # [N, D]
+    sorted_ends = torch.gather(ends, 1, sort_idx)
+    sorted_valid = sorted_starts < INF  # [N, D]
+
+    # Merge adjacent / overlapping intervals via a D-round sequential scan
+    # (D is small: it equals the max tree depth, typically < 20).
+    # new_group_flag[:, d] = 1 iff interval d starts a fresh group.
+    new_group_flag = torch.zeros(N, D, dtype=torch.int64, device=device)
+    new_group_flag[:, 0] = sorted_valid[:, 0].to(torch.int64)
+    running_end = sorted_ends[:, 0].clone()
+    for d in range(1, D):
+        cur_s = sorted_starts[:, d]
+        cur_e = sorted_ends[:, d]
+        valid_d = sorted_valid[:, d]
+        extend = valid_d & (cur_s <= running_end)
+        new_group_flag[:, d] = (valid_d & ~extend).to(torch.int64)
+        running_end = torch.where(
+            extend,
+            torch.maximum(running_end, cur_e),
+            torch.where(valid_d, cur_e, running_end),
+        )
+
+    # Group id per position: cumsum(new_group_flag) - 1. Invalid positions keep a
+    # safe-index-0 placeholder; we'll mask them out of the scatter reductions.
+    group_id = new_group_flag.cumsum(dim=1) - 1  # [N, D]
+    safe_group_id = torch.where(sorted_valid, group_id, torch.zeros_like(group_id))
+    num_groups_per_row = torch.where(
+        sorted_valid, group_id + 1, torch.zeros_like(group_id)
+    ).amax(dim=1)  # [N]
+    max_groups = max(int(num_groups_per_row.max().item()), 1)
+
+    # Flatten [N, D] → [N*max_groups] for scatter_reduce.
+    flat_idx = (
+        torch.arange(N, dtype=torch.int64, device=device).unsqueeze(1) * max_groups
+        + safe_group_id
+    ).view(-1)
+    starts_src = torch.where(
+        sorted_valid, sorted_starts, torch.full_like(sorted_starts, INF)
+    ).view(-1)
+    ends_src = torch.where(
+        sorted_valid, sorted_ends, torch.zeros_like(sorted_ends)
+    ).view(-1)
+
+    group_starts = torch.full(
+        (N * max_groups,), INF, dtype=torch.int64, device=device
+    )
+    group_ends = torch.zeros(N * max_groups, dtype=torch.int64, device=device)
+    group_starts.scatter_reduce_(0, flat_idx, starts_src, reduce="amin", include_self=True)
+    group_ends.scatter_reduce_(0, flat_idx, ends_src, reduce="amax", include_self=True)
+
+    group_starts = group_starts.view(N, max_groups)
+    group_ends = group_ends.view(N, max_groups)
+
+    # Zero out slots past num_groups_per_row for a clean output.
+    col_idx = torch.arange(max_groups, dtype=torch.int64, device=device).unsqueeze(0)
+    valid_group = col_idx < num_groups_per_row.unsqueeze(1)  # [N, max_groups]
+    group_starts = torch.where(valid_group, group_starts, torch.zeros_like(group_starts))
+    group_ends = torch.where(valid_group, group_ends, torch.zeros_like(group_ends))
+
+    node_ranges = torch.stack(
+        [group_starts.to(torch.int32), group_ends.to(torch.int32)], dim=-1
+    )  # [N, max_groups, 2]
+    node_num_ranges = num_groups_per_row.to(torch.int32)
+    return node_ranges, node_num_ranges, max_groups
 
 
 def compute_token_to_node(
@@ -1270,15 +1372,16 @@ def compute_token_to_node(
     """Expand cu_node_lens into a per-token node mapping.
 
     Returns:
-        token_to_node: [S], int32
+        token_to_node: [S], int32 on the same device as `cu_node_lens`.
     """
-    cu = cu_node_lens.cpu().tolist()
-    N = len(cu) - 1
-    S = cu[-1]
-    token_to_node = torch.empty(S, dtype=torch.int32)
-    for n in range(N):
-        token_to_node[cu[n]:cu[n + 1]] = n
-    return token_to_node
+    device = cu_node_lens.device
+    cu = cu_node_lens.to(torch.int64)
+    N = int(cu.shape[0]) - 1
+    if N == 0:
+        return torch.empty(0, dtype=torch.int32, device=device)
+    node_lens = cu[1:] - cu[:-1]  # [N], int64
+    node_ids = torch.arange(N, dtype=torch.int32, device=device)
+    return torch.repeat_interleave(node_ids, node_lens)
 
 
 def compute_logical_kblock_runs(
@@ -1408,104 +1511,113 @@ def compute_block_mask(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute block-level mask and per-Q-block K-block ranges.
 
-    Vectorized implementation: O(N * max_depth * num_k_blocks) tensor ops
-    instead of O(num_q_blocks * num_k_blocks) Python loops.
+    Runs fully on the input device (CPU or CUDA). The boundary Q-block
+    aggregation is vectorized via repeat_interleave + scatter_reduce so there
+    is no Python-level loop over nodes.
 
     Returns:
         block_mask: [num_q_blocks, num_k_blocks], uint8
             0=skip, 1=element mask, 2=fully visible, 3=causal-only
         q_block_n_range: [num_q_blocks, 2], int32
-            [min, max) K-block range per Q-block
+            [min, max) K-block range per Q-block (same device as inputs)
     """
-    S = cu_node_lens[-1].item()
-    N = len(node_num_ranges)
+    device = cu_node_lens.device
+    S = int(cu_node_lens[-1].item())
+    N = int(node_num_ranges.shape[0])
     num_q_blocks = (S + kBlockM - 1) // kBlockM
     num_k_blocks = (S + kBlockN - 1) // kBlockN
 
-    nr = node_ranges.cpu()       # [N, max_depth, 2]
-    nnr = node_num_ranges.cpu()  # [N]
-    t2n = token_to_node.cpu()    # [S]
-    max_depth = nr.shape[1]
+    nr = node_ranges.to(torch.int64)     # [N, max_depth, 2]
+    nnr = node_num_ranges.to(torch.int64)  # [N]
+    t2n = token_to_node.to(torch.int64)  # [S]
+    max_depth = int(nr.shape[1])
 
     # --- Step 1: Vectorized node_vis_count[N, num_k_blocks] ---
-    # For each (node, range, k_block), compute overlap length.
     range_starts = nr[:, :, 0].unsqueeze(2)   # [N, max_depth, 1]
     range_ends = nr[:, :, 1].unsqueeze(2)     # [N, max_depth, 1]
 
-    kb_starts = (torch.arange(num_k_blocks) * kBlockN).unsqueeze(0).unsqueeze(0)  # [1, 1, K]
-    kb_ends = torch.minimum(kb_starts + kBlockN, torch.tensor(S))                 # [1, 1, K]
+    kb_starts_row = (torch.arange(num_k_blocks, dtype=torch.int64, device=device) * kBlockN)  # [K]
+    S_t = torch.tensor(S, dtype=torch.int64, device=device)
+    kb_ends_row = torch.minimum(kb_starts_row + kBlockN, S_t)  # [K]
 
-    overlap_lo = torch.maximum(range_starts, kb_starts)   # [N, max_depth, K]
-    overlap_hi = torch.minimum(range_ends, kb_ends)        # [N, max_depth, K]
-    overlap = (overlap_hi - overlap_lo).clamp(min=0)       # [N, max_depth, K]
+    overlap_lo = torch.maximum(range_starts, kb_starts_row.view(1, 1, num_k_blocks))
+    overlap_hi = torch.minimum(range_ends, kb_ends_row.view(1, 1, num_k_blocks))
+    overlap = (overlap_hi - overlap_lo).clamp(min=0)  # [N, max_depth, K]
 
-    # Mask out invalid ranges (index >= node_num_ranges)
-    range_valid = torch.arange(max_depth).unsqueeze(0) < nnr.unsqueeze(1)  # [N, max_depth]
-    overlap = overlap * range_valid.unsqueeze(2)  # [N, max_depth, K]
+    range_valid = (
+        torch.arange(max_depth, dtype=torch.int64, device=device).unsqueeze(0)
+        < nnr.unsqueeze(1)
+    )  # [N, max_depth]
+    overlap = overlap * range_valid.unsqueeze(2)
 
     node_vis_count = overlap.sum(dim=1)  # [N, K]
 
     # --- Step 2: Per-node boolean masks ---
-    kb_sizes = kb_ends.squeeze(0).squeeze(0) - kb_starts.squeeze(0).squeeze(0)  # [K]
-    node_sees_full = (node_vis_count == kb_sizes.unsqueeze(0))  # [N, K]
-    node_sees_any = (node_vis_count > 0)                        # [N, K]
+    kb_sizes = kb_ends_row - kb_starts_row  # [K]
+    node_sees_full = node_vis_count == kb_sizes.unsqueeze(0)  # [N, K]
+    node_sees_any = node_vis_count > 0                        # [N, K]
 
     # --- Step 3: Per-Q-block node aggregation ---
-    # Determine first and last node in each Q-block
-    qb_first_pos = torch.arange(num_q_blocks) * kBlockM                                # [Q]
-    qb_last_pos = torch.minimum(qb_first_pos + kBlockM - 1, torch.tensor(S - 1))       # [Q]
+    qb_first_pos = torch.arange(num_q_blocks, dtype=torch.int64, device=device) * kBlockM
+    qb_last_pos = torch.minimum(
+        qb_first_pos + kBlockM - 1, torch.tensor(S - 1, dtype=torch.int64, device=device)
+    )
     qb_first_nid = t2n[qb_first_pos]  # [Q]
     qb_last_nid = t2n[qb_last_pos]    # [Q]
 
-    # Start with first node's values
-    any_vis = node_sees_any[qb_first_nid].clone()    # [Q, K]
-    all_full = node_sees_full[qb_first_nid].clone()  # [Q, K]
+    # Expand each Q-block into one entry per node it touches, then reduce
+    # any_vis with amax (=OR) and all_full with amin (=AND) over those entries.
+    # Total entries = sum_q (last_nid[q] - first_nid[q] + 1) ≤ 2·num_q_blocks·avg_span
+    # which in production is O(max(N, num_q_blocks)).
+    span = (qb_last_nid - qb_first_nid + 1)  # [Q]
+    q_expanded = torch.repeat_interleave(
+        torch.arange(num_q_blocks, dtype=torch.int64, device=device), span
+    )  # [total]
+    cum_span = span.cumsum(0) - span
+    local_idx = (
+        torch.arange(int(span.sum().item()), dtype=torch.int64, device=device)
+        - cum_span[q_expanded]
+    )
+    n_expanded = qb_first_nid[q_expanded] + local_idx  # [total]
 
-    # Handle boundary Q-blocks (spanning multiple nodes)
-    # Only iterate over Q-blocks at node boundaries — at most N such blocks
-    boundary_mask = qb_first_nid != qb_last_nid
-    boundary_qbs = boundary_mask.nonzero(as_tuple=True)[0]
-    for qb_idx in boundary_qbs.tolist():
-        first_nid = qb_first_nid[qb_idx].item()
-        last_nid = qb_last_nid[qb_idx].item()
-        # Aggregate all nodes from first_nid+1 to last_nid
-        for nid in range(first_nid + 1, last_nid + 1):
-            any_vis[qb_idx] |= node_sees_any[nid]
-            all_full[qb_idx] &= node_sees_full[nid]
+    src_any = node_sees_any[n_expanded].to(torch.int8)      # [total, K]
+    src_full = node_sees_full[n_expanded].to(torch.int8)    # [total, K]
+
+    idx2d = q_expanded.unsqueeze(1).expand(-1, num_k_blocks)
+    any_vis_i = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
+    all_full_i = torch.ones(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
+    any_vis_i.scatter_reduce_(0, idx2d, src_any, reduce="amax", include_self=True)
+    all_full_i.scatter_reduce_(0, idx2d, src_full, reduce="amin", include_self=True)
+    any_vis = any_vis_i.bool()    # [Q, K]
+    all_full = all_full_i.bool()  # [Q, K]
 
     # --- Step 4: Classify block_mask ---
-    qb_starts = qb_first_pos                                                    # [Q]
-    qb_ends = torch.minimum(qb_first_pos + kBlockM, torch.tensor(S))            # [Q]
-    kb_starts_1d = torch.arange(num_k_blocks) * kBlockN                         # [K]
-    kb_ends_1d = torch.minimum(kb_starts_1d + kBlockN, torch.tensor(S))         # [K]
+    qb_starts = qb_first_pos
+    qb_ends = torch.minimum(qb_first_pos + kBlockM, S_t)
 
-    # Causal: K-block starts at or after Q-block end → invisible
-    causal_invis = kb_starts_1d.unsqueeze(0) >= qb_ends.unsqueeze(1)            # [Q, K]
-    # Causal clear: K-block ends before or at first Q position → no causal boundary
-    causal_clear = kb_ends_1d.unsqueeze(0) <= (qb_starts + 1).unsqueeze(1)      # [Q, K]
+    causal_invis = kb_starts_row.unsqueeze(0) >= qb_ends.unsqueeze(1)          # [Q, K]
+    causal_clear = kb_ends_row.unsqueeze(0) <= (qb_starts + 1).unsqueeze(1)    # [Q, K]
 
     visible = any_vis & ~causal_invis  # [Q, K]
 
-    block_mask = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.uint8)
-    # bm=2: fully visible, no causal boundary
-    block_mask[visible & all_full & causal_clear] = 2
-    # bm=3: fully visible to all nodes, but has causal boundary
-    block_mask[visible & all_full & ~causal_clear] = 3
-    # bm=1: partially visible (element-level mask needed)
-    block_mask[visible & ~all_full] = 1
+    # Single-pass classification: 0 = skip, 1 = element mask, 2 = full, 3 = causal
+    block_mask = torch.where(
+        visible,
+        torch.where(all_full, torch.where(causal_clear, 2, 3), 1),
+        0,
+    ).to(torch.uint8)
 
     # --- Step 5: Compute q_block_n_range (vectorized) ---
     nonzero = block_mask > 0  # [Q, K]
     has_any = nonzero.any(dim=1)  # [Q]
-    # For rows with no visible blocks, argmax returns 0 — mask with has_any
-    k_indices = torch.arange(num_k_blocks).unsqueeze(0)  # [1, K]
-    # Replace invisible positions with large/small sentinel for min/max
-    big = num_k_blocks
+    k_indices = torch.arange(num_k_blocks, dtype=torch.int64, device=device).unsqueeze(0)
+    big = torch.full((1,), num_k_blocks, dtype=torch.int64, device=device)
+    neg = torch.full((1,), -1, dtype=torch.int64, device=device)
     first_k = torch.where(nonzero, k_indices, big).min(dim=1).values   # [Q]
-    last_k = torch.where(nonzero, k_indices, -1).max(dim=1).values     # [Q]
-    q_block_n_range = torch.zeros(num_q_blocks, 2, dtype=torch.int32)
-    q_block_n_range[has_any, 0] = first_k[has_any].to(torch.int32)
-    q_block_n_range[has_any, 1] = (last_k[has_any] + 1).to(torch.int32)
+    last_k = torch.where(nonzero, k_indices, neg).max(dim=1).values    # [Q]
+    q_block_n_range = torch.zeros(num_q_blocks, 2, dtype=torch.int32, device=device)
+    q_block_n_range[:, 0] = torch.where(has_any, first_k, torch.zeros_like(first_k)).to(torch.int32)
+    q_block_n_range[:, 1] = torch.where(has_any, last_k + 1, torch.zeros_like(last_k)).to(torch.int32)
 
     return block_mask, q_block_n_range
 
@@ -1536,6 +1648,13 @@ def precompute_tree_metadata(
         headdim_v = headdim
     if device is None:
         device = torch.device("cuda")
+    device = torch.device(device) if not isinstance(device, torch.device) else device
+
+    # Move topology to the target device up-front so every downstream op runs
+    # there (eliminates the per-call CPU tensor-dispatch tax that dominated
+    # the pre-refactor 4.2 s / call cost).
+    cu_node_lens = cu_node_lens.to(device=device, dtype=torch.int32)
+    node_parent = node_parent.to(device=device, dtype=torch.int32)
 
     validate_tree_topology(cu_node_lens, node_parent)
 
@@ -1552,67 +1671,28 @@ def precompute_tree_metadata(
         kBlockM=kBlockM, kBlockN=kBlockN,
     )
 
-    N = len(node_parent)
-    S = cu_node_lens[-1].item()
+    N = int(node_parent.shape[0])
 
     result = {
-        "node_ranges": node_ranges.to(device),
-        "node_num_ranges": node_num_ranges.to(device),
-        "token_to_node": token_to_node.to(device),
-        "block_mask": block_mask_tensor.to(device),
-        "q_block_n_range": q_block_n_range.to(device),
+        "node_ranges": node_ranges,
+        "node_num_ranges": node_num_ranges,
+        "token_to_node": token_to_node,
+        "block_mask": block_mask_tensor,
+        "q_block_n_range": q_block_n_range,
         "max_depth": max_depth,
         "num_nodes": N,
     }
 
-    # Precompute forward paged-gather metadata: page_table, cu_seqlens,
-    # gather_idx for scratch pages, and pre-allocate K/V buffers.
-    # This is reused across all attention layers for the same tree topology.
-    cu = cu_node_lens.cpu().tolist()
-    par = node_parent.cpu().tolist()
-
-    # Compute per-node visible ranges (reuse already-computed node_ranges)
-    nr_cpu = node_ranges.cpu()
-    nnr_cpu = node_num_ranges.cpu()
-    all_ranges_list = []
-    for n in range(N):
-        nnr = nnr_cpu[n].item()
-        all_ranges_list.append([(nr_cpu[n, r, 0].item(), nr_cpu[n, r, 1].item())
-                                for r in range(nnr)])
-
-    # Build page_size=1 page_table: per-node, per visible K position → forest row index
-    cu_q_list = [0]
-    cu_k_list = [0]
-    page_table_rows = []
-    max_visible_k = 0
-    for n in range(N):
-        node_q_len = cu[n + 1] - cu[n]
-        if node_q_len == 0:
-            cu_q_list.append(cu_q_list[-1])
-            cu_k_list.append(cu_k_list[-1])
-            page_table_rows.append(torch.empty(0, dtype=torch.int32))
-            continue
-        idx_parts = []
-        total_k = 0
-        for (s, e) in all_ranges_list[n]:
-            idx_parts.append(torch.arange(s, e, dtype=torch.int32))
-            total_k += (e - s)
-        page_table_rows.append(torch.cat(idx_parts) if idx_parts else torch.empty(0, dtype=torch.int32))
-        max_visible_k = max(max_visible_k, total_k)
-        cu_q_list.append(cu_q_list[-1] + node_q_len)
-        cu_k_list.append(cu_k_list[-1] + total_k)
-
-    page_table_fwd = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
-    for n in range(N):
-        pt = page_table_rows[n]
-        if len(pt) > 0:
-            page_table_fwd[n, :len(pt)] = pt.to(device)
-
+    # Precompute forward paged-gather metadata: page_table, cu_seqlens.
+    # Reused across all attention layers for the same tree topology.
+    page_table_fwd, cu_q_tensor, cu_k_tensor, fwd_max_q, fwd_max_k = _build_fwd_page_table(
+        cu_node_lens, node_ranges, node_num_ranges, device
+    )
     result["fwd_page_table"] = page_table_fwd
-    result["fwd_cu_seqlens_q"] = torch.tensor(cu_q_list, dtype=torch.int32, device=device)
-    result["fwd_cu_seqlens_k"] = torch.tensor(cu_k_list, dtype=torch.int32, device=device)
-    result["fwd_max_seqlen_q"] = max(cu_q_list[i + 1] - cu_q_list[i] for i in range(N))
-    result["fwd_max_seqlen_k"] = max(cu_k_list[i + 1] - cu_k_list[i] for i in range(N))
+    result["fwd_cu_seqlens_q"] = cu_q_tensor
+    result["fwd_cu_seqlens_k"] = cu_k_tensor
+    result["fwd_max_seqlen_q"] = fwd_max_q
+    result["fwd_max_seqlen_k"] = fwd_max_k
 
     # Also precompute backward metadata (different tile sizes)
     kBlockM_bwd, kBlockN_bwd = get_tile_size_bwd_sm90(headdim, headdim_v)
@@ -1620,7 +1700,7 @@ def precompute_tree_metadata(
         cu_node_lens, node_parent, node_ranges, node_num_ranges, token_to_node,
         kBlockM=kBlockM_bwd, kBlockN=kBlockN_bwd,
     )
-    S = cu_node_lens[-1].item()
+    S = int(cu_node_lens[-1].item())
     num_q_blocks_bwd = (S + kBlockM_bwd - 1) // kBlockM_bwd
     num_k_blocks_bwd = (S + kBlockN_bwd - 1) // kBlockN_bwd
     n_block_m_range = compute_n_block_m_range(block_mask_bwd, num_q_blocks_bwd, num_k_blocks_bwd)
@@ -1635,10 +1715,92 @@ def precompute_tree_metadata(
     # Pack [m_range (N,2), nomask_range (N,2)] along dim=0 → (2N, 2).
     # C++ offsets pointer by N*2 ints to access the nomask_range half.
     n_block_m_range_packed = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
-    result["block_mask_bwd"] = block_mask_bwd.to(device)
-    result["n_block_m_range"] = n_block_m_range_packed.to(device)
+    result["block_mask_bwd"] = block_mask_bwd
+    result["n_block_m_range"] = n_block_m_range_packed
 
     return result
+
+
+def _build_fwd_page_table(
+    cu_node_lens: torch.Tensor,   # [N+1], int32 on device
+    node_ranges: torch.Tensor,    # [N, max_depth, 2], int32 on device
+    node_num_ranges: torch.Tensor,  # [N], int32 on device
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Vectorized builder for the per-node forward page_table and cu_seqlens.
+
+    For each node n, the visible K positions are the union of its ancestor
+    token ranges (stored as node_ranges[n]). We assign each visible K slot a
+    column 0..num_visible-1 and set page_table[n, col] = forest_row (page_size=1).
+
+    Nodes whose own Q length is zero contribute zero rows in both cu_q and cu_k.
+    """
+    N = int(node_num_ranges.shape[0])
+    cu_i64 = cu_node_lens.to(torch.int64)
+
+    if N == 0:
+        empty1 = torch.zeros(1, dtype=torch.int32, device=device)
+        return (
+            torch.zeros(0, 0, dtype=torch.int32, device=device),
+            empty1,
+            empty1,
+            0,
+            0,
+        )
+
+    q_len = cu_i64[1:] - cu_i64[:-1]  # [N]
+    has_q = q_len > 0
+    D = int(node_ranges.shape[1])
+
+    nr64 = node_ranges.to(torch.int64)
+    nnr64 = node_num_ranges.to(torch.int64)
+    d_arange = torch.arange(D, dtype=torch.int64, device=device).unsqueeze(0)  # [1, D]
+    valid_d = (d_arange < nnr64.unsqueeze(1)) & has_q.unsqueeze(1)              # [N, D]
+
+    range_lens = torch.where(
+        valid_d, nr64[:, :, 1] - nr64[:, :, 0], torch.zeros_like(nr64[:, :, 0])
+    )  # [N, D]
+    per_node_visible = range_lens.sum(dim=1)  # [N]
+    max_visible_k = int(per_node_visible.max().item())
+
+    # Offset of d-th range within its node's row: exclusive cumsum along D.
+    off_per_range = torch.cat(
+        [
+            torch.zeros(N, 1, dtype=torch.int64, device=device),
+            range_lens.cumsum(dim=1)[:, :-1],
+        ],
+        dim=1,
+    )  # [N, D]
+
+    flat_range_lens = range_lens.reshape(-1)  # [N*D]
+    total_entries = int(flat_range_lens.sum().item())
+
+    page_table_fwd = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
+
+    if total_entries > 0:
+        pair_idx = torch.repeat_interleave(
+            torch.arange(N * D, dtype=torch.int64, device=device),
+            flat_range_lens,
+        )  # [total_entries]
+        start_of_pair = flat_range_lens.cumsum(0) - flat_range_lens  # [N*D]
+        entry_idx = torch.arange(total_entries, dtype=torch.int64, device=device)
+        local_idx = entry_idx - start_of_pair[pair_idx]  # [total_entries]
+
+        n_expanded = pair_idx // D
+        range_starts_flat = nr64[:, :, 0].reshape(-1)  # [N*D]
+        forest_row = range_starts_flat[pair_idx] + local_idx
+
+        off_per_range_flat = off_per_range.reshape(-1)  # [N*D]
+        k_col = off_per_range_flat[pair_idx] + local_idx
+
+        page_table_fwd[n_expanded, k_col] = forest_row.to(torch.int32)
+
+    zero1 = torch.zeros(1, dtype=torch.int64, device=device)
+    cu_q_tensor = torch.cat([zero1, q_len.cumsum(0)]).to(torch.int32)
+    cu_k_tensor = torch.cat([zero1, per_node_visible.cumsum(0)]).to(torch.int32)
+    fwd_max_q = int(q_len.max().item())
+    fwd_max_k = max_visible_k
+    return page_table_fwd, cu_q_tensor, cu_k_tensor, fwd_max_q, fwd_max_k
 
 
 def flash_attn_tree_func(
@@ -1864,7 +2026,7 @@ def compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks):
     """Compute per K-block Q-block range from block_mask.
 
     For each K-block, find the [min, max) range of Q-blocks that have
-    non-zero block_mask entries.
+    non-zero block_mask entries. Vectorized on the input device.
 
     Args:
         block_mask: [num_q_blocks, num_k_blocks], uint8
@@ -1874,17 +2036,17 @@ def compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks):
     Returns:
         n_block_m_range: [num_k_blocks, 2], int32
     """
-    n_block_m_range = torch.zeros(num_k_blocks, 2, dtype=torch.int32)
-    for kb in range(num_k_blocks):
-        m_min, m_max = num_q_blocks, 0
-        for qb in range(num_q_blocks):
-            if block_mask[qb, kb] > 0:
-                m_min = min(m_min, qb)
-                m_max = max(m_max, qb + 1)
-        if m_min >= m_max:
-            m_min, m_max = 0, 0
-        n_block_m_range[kb, 0] = m_min
-        n_block_m_range[kb, 1] = m_max
+    device = block_mask.device
+    nonzero = block_mask > 0                                                       # [Q, K]
+    has_any = nonzero.any(dim=0)                                                   # [K]
+    m_idx = torch.arange(num_q_blocks, dtype=torch.int64, device=device).unsqueeze(1)  # [Q, 1]
+    big = torch.full((1, 1), num_q_blocks, dtype=torch.int64, device=device)
+    neg = torch.full((1, 1), -1, dtype=torch.int64, device=device)
+    first_m = torch.where(nonzero, m_idx, big).min(dim=0).values                   # [K]
+    last_m = torch.where(nonzero, m_idx, neg).max(dim=0).values                    # [K]
+    n_block_m_range = torch.zeros(num_k_blocks, 2, dtype=torch.int32, device=device)
+    n_block_m_range[:, 0] = torch.where(has_any, first_m, torch.zeros_like(first_m)).to(torch.int32)
+    n_block_m_range[:, 1] = torch.where(has_any, last_m + 1, torch.zeros_like(last_m)).to(torch.int32)
     return n_block_m_range
 
 
@@ -1902,6 +2064,11 @@ def compute_n_block_nomask_range(block_mask, n_block_m_range, num_k_blocks):
     of a K-block. Remaining bm==2 blocks outside the chosen run fall back to
     Phase 1/3 which reads block_mask per iteration (correct, slightly slower).
 
+    Vectorized: group consecutive bm==2 rows (per column) with a cumsum-based
+    run-id, scatter_add the per-(row-group, column) lengths, argmax over rows
+    per column to pick the best run, then recover the start via the first-True
+    position within that run.
+
     Args:
         block_mask: [num_q_blocks, num_k_blocks], uint8
         n_block_m_range: [num_k_blocks, 2], int32 — [m_min, m_max) per K-block
@@ -1912,38 +2079,67 @@ def compute_n_block_nomask_range(block_mask, n_block_m_range, num_k_blocks):
             longest contiguous bm==2 run within [m_min, m_max). If no bm==2
             block exists, returns [m_max, m_max) (empty range).
     """
-    n_block_nomask_range = torch.empty_like(n_block_m_range)
-    for n in range(num_k_blocks):
-        m_min = int(n_block_m_range[n, 0].item())
-        m_max = int(n_block_m_range[n, 1].item())
-        best_start = m_max
-        best_len = 0
-        run_start = -1
-        for m in range(m_min, m_max + 1):
-            is_two = m < m_max and int(block_mask[m, n].item()) == 2
-            if is_two:
-                if run_start < 0:
-                    run_start = m
-            else:
-                if run_start >= 0:
-                    run_len = m - run_start
-                    if run_len > best_len:
-                        best_len = run_len
-                        best_start = run_start
-                    run_start = -1
-        n_block_nomask_range[n, 0] = best_start
-        n_block_nomask_range[n, 1] = best_start + best_len
-        # Defensive: the kernel's Phase-2 correctness depends on this invariant.
-        # Cheap (O(best_len) per K-block), and catches any future regression in
-        # the loop above before it becomes a silent-huge-dq bug again.
-        if best_len > 0:
-            seg = block_mask[best_start : best_start + best_len, n]
-            if bool((seg != 2).any().item()):
-                raise AssertionError(
-                    f"compute_n_block_nomask_range invariant violated at n_block={n}: "
-                    f"selected run [{best_start},{best_start + best_len}) contains non-bm==2 entries"
-                )
-    return n_block_nomask_range
+    device = block_mask.device
+    num_q_blocks, K = block_mask.shape
+    assert K == num_k_blocks
+
+    m_min = n_block_m_range[:, 0].to(torch.int64)  # [K]
+    m_max = n_block_m_range[:, 1].to(torch.int64)  # [K]
+    m_arange = torch.arange(num_q_blocks, dtype=torch.int64, device=device).unsqueeze(1)  # [Q, 1]
+    in_range = (m_arange >= m_min.unsqueeze(0)) & (m_arange < m_max.unsqueeze(0))         # [Q, K]
+    is_two = (block_mask == 2) & in_range                                                 # [Q, K]
+
+    # Per-column "run id": cumsum of reset flag (= not-is_two). Rows with the
+    # same run id inside one column form a contiguous block; the last reset
+    # before a run of trues starts the run.
+    reset = (~is_two).to(torch.int64)
+    grp = reset.cumsum(dim=0)  # [Q, K]
+    # Per-column max run id (upper bound on the number of distinct groups).
+    max_groups = int(grp.max().item()) + 1 if num_q_blocks > 0 else 1
+
+    # Flatten (row_group, col) → linear index for scatter_add of per-group lengths.
+    k_arange = torch.arange(K, dtype=torch.int64, device=device).unsqueeze(0).expand(num_q_blocks, K)
+    flat_idx = (grp * K + k_arange).view(-1)
+    counts = torch.zeros(max_groups * K, dtype=torch.int64, device=device)
+    counts.scatter_add_(0, flat_idx, is_two.to(torch.int64).view(-1))
+    counts = counts.view(max_groups, K)
+
+    best_len, best_grp = counts.max(dim=0)  # [K], [K]
+
+    # Recover the start row of the best group per column: first row where
+    # grp == best_grp AND is_two is True. Use argmin of a sentinel tensor
+    # with True rows holding their own index and False rows holding +inf.
+    is_best = (grp == best_grp.unsqueeze(0)) & is_two  # [Q, K]
+    sentinel = torch.full_like(m_arange, num_q_blocks).expand(num_q_blocks, K)
+    row_idx = m_arange.expand(num_q_blocks, K)
+    best_start = torch.where(is_best, row_idx, sentinel).min(dim=0).values  # [K]
+
+    has_run = best_len > 0
+    start_out = torch.where(has_run, best_start, m_max).to(torch.int32)
+    end_out = torch.where(has_run, best_start + best_len, m_max).to(torch.int32)
+    result = torch.stack([start_out, end_out], dim=-1)  # [K, 2]
+
+    # Defensive invariant check: every block in the selected run must be bm==2.
+    # Cheap (dominated by a single `all()` over the selected segments).
+    if bool(has_run.any().item()):
+        sel_rows = best_start.unsqueeze(0) + torch.arange(
+            num_q_blocks, dtype=torch.int64, device=device
+        ).unsqueeze(1)  # [Q, K]
+        sel_within = sel_rows < (best_start + best_len).unsqueeze(0)  # [Q, K], True = inside run
+        sel_valid_row = sel_rows < num_q_blocks
+        safe_rows = torch.where(sel_valid_row, sel_rows, torch.zeros_like(sel_rows))
+        k_idx = torch.arange(K, dtype=torch.int64, device=device).unsqueeze(0).expand_as(safe_rows)
+        vals = block_mask[safe_rows, k_idx]
+        bad = sel_within & sel_valid_row & (vals != 2)
+        if bool(bad.any().item()):
+            bad_k = int(bad.any(dim=0).to(torch.int64).argmax().item())
+            s = int(best_start[bad_k].item())
+            e = int((best_start + best_len)[bad_k].item())
+            raise AssertionError(
+                f"compute_n_block_nomask_range invariant violated at n_block={bad_k}: "
+                f"selected run [{s},{e}) contains non-bm==2 entries"
+            )
+    return result
 
 
 def flash_attn_tree_bwd_func(
