@@ -1527,63 +1527,67 @@ def compute_block_mask(
     num_q_blocks = (S + kBlockM - 1) // kBlockM
     num_k_blocks = (S + kBlockN - 1) // kBlockN
 
-    nr = node_ranges.to(torch.int64)     # [N, max_depth, 2]
-    nnr = node_num_ranges.to(torch.int64)  # [N]
-    t2n = token_to_node.to(torch.int64)  # [S]
+    # All indices fit in int32: S ≤ cu_node_lens[-1] < 2^31 by contract, and
+    # node_ranges / node_num_ranges / token_to_node are already int32 from the
+    # caller. Staying int32 avoids the 2x memory cost of the int64 copies.
+    nr = node_ranges if node_ranges.dtype == torch.int32 else node_ranges.to(torch.int32)
+    nnr = node_num_ranges if node_num_ranges.dtype == torch.int32 else node_num_ranges.to(torch.int32)
+    t2n = token_to_node if token_to_node.dtype == torch.int32 else token_to_node.to(torch.int32)
     max_depth = int(nr.shape[1])
 
-    # --- Step 1: Vectorized node_vis_count[N, num_k_blocks] ---
-    range_starts = nr[:, :, 0].unsqueeze(2)   # [N, max_depth, 1]
-    range_ends = nr[:, :, 1].unsqueeze(2)     # [N, max_depth, 1]
+    # --- Step 1: node_vis_count[N, num_k_blocks], streamed over depth ---
+    # Materializing [N, max_depth, K] int64 (the previous approach) was the
+    # dominant scratch allocation here. Streaming over d keeps peak at [N, K]
+    # int32 per iter, which is ~(max_depth × int64/int32) = ~100x smaller for
+    # pg1-style trees (N=6000, max_depth≈20, K≈300).
+    kb_starts_row = torch.arange(num_k_blocks, dtype=torch.int32, device=device) * kBlockN  # [K]
+    kb_ends_row = torch.clamp(kb_starts_row + kBlockN, max=S)  # [K]
+    kb_sizes = kb_ends_row - kb_starts_row  # [K]
 
-    kb_starts_row = (torch.arange(num_k_blocks, dtype=torch.int64, device=device) * kBlockN)  # [K]
-    S_t = torch.tensor(S, dtype=torch.int64, device=device)
-    kb_ends_row = torch.minimum(kb_starts_row + kBlockN, S_t)  # [K]
-
-    overlap_lo = torch.maximum(range_starts, kb_starts_row.view(1, 1, num_k_blocks))
-    overlap_hi = torch.minimum(range_ends, kb_ends_row.view(1, 1, num_k_blocks))
-    overlap = (overlap_hi - overlap_lo).clamp(min=0)  # [N, max_depth, K]
-
-    range_valid = (
-        torch.arange(max_depth, dtype=torch.int64, device=device).unsqueeze(0)
-        < nnr.unsqueeze(1)
-    )  # [N, max_depth]
-    overlap = overlap * range_valid.unsqueeze(2)
-
-    node_vis_count = overlap.sum(dim=1)  # [N, K]
+    node_vis_count = torch.zeros(N, num_k_blocks, dtype=torch.int32, device=device)
+    kb_lo_row = kb_starts_row.view(1, num_k_blocks)
+    kb_hi_row = kb_ends_row.view(1, num_k_blocks)
+    for d in range(max_depth):
+        rs = nr[:, d, 0].unsqueeze(1)  # [N, 1]
+        re = nr[:, d, 1].unsqueeze(1)  # [N, 1]
+        # Invalid slots (d >= nnr[n]) are stored as (0, 0) by compute_node_attn_ranges,
+        # which yields overlap=0 for every k-block — no explicit mask needed.
+        ov = (torch.minimum(re, kb_hi_row) - torch.maximum(rs, kb_lo_row)).clamp_(min=0)
+        node_vis_count.add_(ov)
 
     # --- Step 2: Per-node boolean masks ---
-    kb_sizes = kb_ends_row - kb_starts_row  # [K]
     node_sees_full = node_vis_count == kb_sizes.unsqueeze(0)  # [N, K]
     node_sees_any = node_vis_count > 0                        # [N, K]
 
     # --- Step 3: Per-Q-block node aggregation ---
-    qb_first_pos = torch.arange(num_q_blocks, dtype=torch.int64, device=device) * kBlockM
-    qb_last_pos = torch.minimum(
-        qb_first_pos + kBlockM - 1, torch.tensor(S - 1, dtype=torch.int64, device=device)
-    )
-    qb_first_nid = t2n[qb_first_pos]  # [Q]
-    qb_last_nid = t2n[qb_last_pos]    # [Q]
+    qb_first_pos = torch.arange(num_q_blocks, dtype=torch.int32, device=device) * kBlockM
+    qb_last_pos = torch.clamp(qb_first_pos + (kBlockM - 1), max=S - 1)
+    # Index tensors must be int64 for advanced indexing; the [Q]-size tensors
+    # are tiny (kBlockM×Q = S elements once expanded) so the int64 cost is moot.
+    qb_first_nid = t2n[qb_first_pos.to(torch.int64)]  # [Q] int32
+    qb_last_nid = t2n[qb_last_pos.to(torch.int64)]    # [Q] int32
 
     # Expand each Q-block into one entry per node it touches, then reduce
     # any_vis with amax (=OR) and all_full with amin (=AND) over those entries.
-    # Total entries = sum_q (last_nid[q] - first_nid[q] + 1) ≤ 2·num_q_blocks·avg_span
-    # which in production is O(max(N, num_q_blocks)).
-    span = (qb_last_nid - qb_first_nid + 1)  # [Q]
-    q_expanded = torch.repeat_interleave(
-        torch.arange(num_q_blocks, dtype=torch.int64, device=device), span
-    )  # [total]
-    cum_span = span.cumsum(0) - span
+    # Total entries = sum_q (last_nid[q] - first_nid[q] + 1) ≤ 2·num_q_blocks·avg_span,
+    # which in production is O(max(N, num_q_blocks)) — small.
+    span = (qb_last_nid - qb_first_nid + 1)  # [Q] int32
+    q_arange_i32 = torch.arange(num_q_blocks, dtype=torch.int32, device=device)
+    q_expanded = torch.repeat_interleave(q_arange_i32, span)  # [total] int32
+    cum_span = span.cumsum(0, dtype=torch.int32) - span  # [Q] int32
+    total = int(span.sum().item())
     local_idx = (
-        torch.arange(int(span.sum().item()), dtype=torch.int64, device=device)
-        - cum_span[q_expanded]
+        torch.arange(total, dtype=torch.int32, device=device)
+        - cum_span[q_expanded.to(torch.int64)]
     )
-    n_expanded = qb_first_nid[q_expanded] + local_idx  # [total]
+    n_expanded = qb_first_nid[q_expanded.to(torch.int64)] + local_idx  # [total] int32
 
-    src_any = node_sees_any[n_expanded].to(torch.int8)      # [total, K]
-    src_full = node_sees_full[n_expanded].to(torch.int8)    # [total, K]
+    # scatter_reduce_ requires int64 indices — cast only here.
+    n_expanded_i64 = n_expanded.to(torch.int64)
+    src_any = node_sees_any[n_expanded_i64].to(torch.int8)    # [total, K]
+    src_full = node_sees_full[n_expanded_i64].to(torch.int8)  # [total, K]
 
-    idx2d = q_expanded.unsqueeze(1).expand(-1, num_k_blocks)
+    idx2d = q_expanded.to(torch.int64).unsqueeze(1).expand(-1, num_k_blocks)
     any_vis_i = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
     all_full_i = torch.ones(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
     any_vis_i.scatter_reduce_(0, idx2d, src_any, reduce="amax", include_self=True)
@@ -1593,7 +1597,7 @@ def compute_block_mask(
 
     # --- Step 4: Classify block_mask ---
     qb_starts = qb_first_pos
-    qb_ends = torch.minimum(qb_first_pos + kBlockM, S_t)
+    qb_ends = torch.clamp(qb_first_pos + kBlockM, max=S)
 
     causal_invis = kb_starts_row.unsqueeze(0) >= qb_ends.unsqueeze(1)          # [Q, K]
     causal_clear = kb_ends_row.unsqueeze(0) <= (qb_starts + 1).unsqueeze(1)    # [Q, K]
@@ -1610,14 +1614,14 @@ def compute_block_mask(
     # --- Step 5: Compute q_block_n_range (vectorized) ---
     nonzero = block_mask > 0  # [Q, K]
     has_any = nonzero.any(dim=1)  # [Q]
-    k_indices = torch.arange(num_k_blocks, dtype=torch.int64, device=device).unsqueeze(0)
-    big = torch.full((1,), num_k_blocks, dtype=torch.int64, device=device)
-    neg = torch.full((1,), -1, dtype=torch.int64, device=device)
-    first_k = torch.where(nonzero, k_indices, big).min(dim=1).values   # [Q]
-    last_k = torch.where(nonzero, k_indices, neg).max(dim=1).values    # [Q]
+    k_indices = torch.arange(num_k_blocks, dtype=torch.int32, device=device).unsqueeze(0)
+    big = torch.full((1,), num_k_blocks, dtype=torch.int32, device=device)
+    neg = torch.full((1,), -1, dtype=torch.int32, device=device)
+    first_k = torch.where(nonzero, k_indices, big).min(dim=1).values   # [Q] int32
+    last_k = torch.where(nonzero, k_indices, neg).max(dim=1).values    # [Q] int32
     q_block_n_range = torch.zeros(num_q_blocks, 2, dtype=torch.int32, device=device)
-    q_block_n_range[:, 0] = torch.where(has_any, first_k, torch.zeros_like(first_k)).to(torch.int32)
-    q_block_n_range[:, 1] = torch.where(has_any, last_k + 1, torch.zeros_like(last_k)).to(torch.int32)
+    q_block_n_range[:, 0] = torch.where(has_any, first_k, torch.zeros_like(first_k))
+    q_block_n_range[:, 1] = torch.where(has_any, last_k + 1, torch.zeros_like(last_k))
 
     return block_mask, q_block_n_range
 
@@ -1736,7 +1740,6 @@ def _build_fwd_page_table(
     Nodes whose own Q length is zero contribute zero rows in both cu_q and cu_k.
     """
     N = int(node_num_ranges.shape[0])
-    cu_i64 = cu_node_lens.to(torch.int64)
 
     if N == 0:
         empty1 = torch.zeros(1, dtype=torch.int32, device=device)
@@ -1748,56 +1751,77 @@ def _build_fwd_page_table(
             0,
         )
 
-    q_len = cu_i64[1:] - cu_i64[:-1]  # [N]
-    has_q = q_len > 0
-    D = int(node_ranges.shape[1])
+    # All indices fit in int32: forest rows ≤ S, columns ≤ max_visible_k ≤ S,
+    # and total_entries ≤ N × max_visible_k stays well under 2^31 for realistic
+    # trees (S ≲ 10^5, N ≲ 10^4). Keeping int32 end-to-end cuts scratch in half.
+    cu = cu_node_lens if cu_node_lens.dtype == torch.int32 else cu_node_lens.to(torch.int32)
+    nr = node_ranges if node_ranges.dtype == torch.int32 else node_ranges.to(torch.int32)
+    nnr = node_num_ranges if node_num_ranges.dtype == torch.int32 else node_num_ranges.to(torch.int32)
 
-    nr64 = node_ranges.to(torch.int64)
-    nnr64 = node_num_ranges.to(torch.int64)
-    d_arange = torch.arange(D, dtype=torch.int64, device=device).unsqueeze(0)  # [1, D]
-    valid_d = (d_arange < nnr64.unsqueeze(1)) & has_q.unsqueeze(1)              # [N, D]
+    q_len = cu[1:] - cu[:-1]  # [N] int32
+    has_q = q_len > 0
+    D = int(nr.shape[1])
+
+    d_arange = torch.arange(D, dtype=torch.int32, device=device).unsqueeze(0)  # [1, D]
+    valid_d = (d_arange < nnr.unsqueeze(1)) & has_q.unsqueeze(1)                # [N, D]
 
     range_lens = torch.where(
-        valid_d, nr64[:, :, 1] - nr64[:, :, 0], torch.zeros_like(nr64[:, :, 0])
-    )  # [N, D]
-    per_node_visible = range_lens.sum(dim=1)  # [N]
+        valid_d, nr[:, :, 1] - nr[:, :, 0], torch.zeros_like(nr[:, :, 0])
+    )  # [N, D] int32
+    per_node_visible = range_lens.sum(dim=1)  # [N] int32
     max_visible_k = int(per_node_visible.max().item())
 
     # Offset of d-th range within its node's row: exclusive cumsum along D.
+    # torch.cumsum upcasts integer inputs to int64 unless dtype is specified;
+    # pass dtype=torch.int32 explicitly to keep the scratch footprint halved.
     off_per_range = torch.cat(
         [
-            torch.zeros(N, 1, dtype=torch.int64, device=device),
-            range_lens.cumsum(dim=1)[:, :-1],
+            torch.zeros(N, 1, dtype=torch.int32, device=device),
+            range_lens.cumsum(dim=1, dtype=torch.int32)[:, :-1],
         ],
         dim=1,
-    )  # [N, D]
-
-    flat_range_lens = range_lens.reshape(-1)  # [N*D]
-    total_entries = int(flat_range_lens.sum().item())
+    )  # [N, D] int32
 
     page_table_fwd = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
 
-    if total_entries > 0:
-        pair_idx = torch.repeat_interleave(
-            torch.arange(N * D, dtype=torch.int64, device=device),
-            flat_range_lens,
-        )  # [total_entries]
-        start_of_pair = flat_range_lens.cumsum(0) - flat_range_lens  # [N*D]
-        entry_idx = torch.arange(total_entries, dtype=torch.int64, device=device)
-        local_idx = entry_idx - start_of_pair[pair_idx]  # [total_entries]
+    # Stream over D to bound peak scratch at O(entries_at_depth_d) instead of
+    # O(total_entries). For N×max_visible_k-sized trees this turns a ~10GB
+    # allocation into a ~(10GB / D) one that churns through the caching
+    # allocator. D is small (≤ max tree depth, typically ≤ 50), so the Python
+    # overhead of the loop is negligible on CUDA.
+    n_arange = torch.arange(N, dtype=torch.int32, device=device)
+    for d in range(D):
+        lens_d = range_lens[:, d]  # [N] int32
+        total_d = int(lens_d.sum().item())
+        if total_d == 0:
+            continue
 
-        n_expanded = pair_idx // D
-        range_starts_flat = nr64[:, :, 0].reshape(-1)  # [N*D]
-        forest_row = range_starts_flat[pair_idx] + local_idx
+        starts_d = nr[:, d, 0]        # [N] int32
+        offs_d = off_per_range[:, d]  # [N] int32
+        # Exclusive cumsum of lens_d along nodes: local_idx[e] within node n.
+        # (cumsum dtype=torch.int32 to avoid the default int64 upcast.)
+        cum_lens = lens_d.cumsum(0, dtype=torch.int32) - lens_d  # [N] int32
 
-        off_per_range_flat = off_per_range.reshape(-1)  # [N*D]
-        k_col = off_per_range_flat[pair_idx] + local_idx
+        # Expand [N]-sized per-node quantities to [total_d] via repeat_interleave.
+        # Keep everything int32; this is the whole point of the refactor.
+        n_exp = torch.repeat_interleave(n_arange, lens_d)        # [total_d] int32
+        starts_exp = torch.repeat_interleave(starts_d, lens_d)   # [total_d] int32
+        offs_exp = torch.repeat_interleave(offs_d, lens_d)       # [total_d] int32
+        cum_lens_exp = torch.repeat_interleave(cum_lens, lens_d) # [total_d] int32
 
-        page_table_fwd[n_expanded, k_col] = forest_row.to(torch.int32)
+        local_idx_d = (
+            torch.arange(total_d, dtype=torch.int32, device=device) - cum_lens_exp
+        )
+        forest_row_d = starts_exp + local_idx_d  # [total_d] int32
+        col_d = offs_exp + local_idx_d           # [total_d] int32
 
-    zero1 = torch.zeros(1, dtype=torch.int64, device=device)
-    cu_q_tensor = torch.cat([zero1, q_len.cumsum(0)]).to(torch.int32)
-    cu_k_tensor = torch.cat([zero1, per_node_visible.cumsum(0)]).to(torch.int32)
+        # Advanced indexing requires int64 — cast only at scatter time, after
+        # all the scratch arithmetic has been done in int32.
+        page_table_fwd[n_exp.to(torch.int64), col_d.to(torch.int64)] = forest_row_d
+
+    zero1 = torch.zeros(1, dtype=torch.int32, device=device)
+    cu_q_tensor = torch.cat([zero1, q_len.cumsum(0, dtype=torch.int32)])
+    cu_k_tensor = torch.cat([zero1, per_node_visible.cumsum(0, dtype=torch.int32)])
     fwd_max_q = int(q_len.max().item())
     fwd_max_k = max_visible_k
     return page_table_fwd, cu_q_tensor, cu_k_tensor, fwd_max_q, fwd_max_k

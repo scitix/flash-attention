@@ -65,6 +65,7 @@ compute_token_to_node = _m.compute_token_to_node
 compute_block_mask = _m.compute_block_mask
 compute_n_block_m_range = _m.compute_n_block_m_range
 compute_n_block_nomask_range = _m.compute_n_block_nomask_range
+_build_fwd_page_table = _m._build_fwd_page_table
 get_tile_size_fwd_sm90 = _m.get_tile_size_fwd_sm90
 get_tile_size_bwd_sm90 = _m.get_tile_size_bwd_sm90
 
@@ -181,6 +182,57 @@ def ref_compute_n_block_m_range(block_mask, Q, K):
         out[kb, 0] = m_min
         out[kb, 1] = m_max
     return out
+
+
+def ref_build_fwd_page_table(cu_node_lens, node_ranges, node_num_ranges):
+    """Plain-Python reference for _build_fwd_page_table.
+
+    Each row page_table_fwd[n] holds the concatenation of
+    list(range(s, e)) for every (s, e) in node_ranges[n][:nnr[n]],
+    padded to max_visible_k with zeros. Nodes with q_len == 0 get
+    an all-zero row.
+    """
+    cu = cu_node_lens.cpu().tolist()
+    N = len(cu) - 1
+    device = cu_node_lens.device
+    if N == 0:
+        empty1 = torch.zeros(1, dtype=torch.int32, device=device)
+        return (torch.zeros(0, 0, dtype=torch.int32, device=device), empty1, empty1, 0, 0)
+
+    q_lens = [cu[n + 1] - cu[n] for n in range(N)]
+    per_node_rows = []
+    for n in range(N):
+        if q_lens[n] == 0:
+            per_node_rows.append([])
+            continue
+        row = []
+        for r in range(int(node_num_ranges[n].item())):
+            s = int(node_ranges[n, r, 0].item())
+            e = int(node_ranges[n, r, 1].item())
+            row.extend(range(s, e))
+        per_node_rows.append(row)
+
+    per_node_visible = [len(r) for r in per_node_rows]
+    max_visible_k = max(per_node_visible) if per_node_visible else 0
+    page_table = torch.zeros(N, max_visible_k, dtype=torch.int32, device=device)
+    for n, row in enumerate(per_node_rows):
+        if row:
+            page_table[n, : len(row)] = torch.tensor(row, dtype=torch.int32, device=device)
+
+    cu_q = [0]
+    for L in q_lens:
+        cu_q.append(cu_q[-1] + L)
+    cu_k = [0]
+    for L in per_node_visible:
+        cu_k.append(cu_k[-1] + L)
+
+    return (
+        page_table,
+        torch.tensor(cu_q, dtype=torch.int32, device=device),
+        torch.tensor(cu_k, dtype=torch.int32, device=device),
+        max(q_lens) if q_lens else 0,
+        max_visible_k,
+    )
 
 
 def ref_compute_n_block_nomask_range(block_mask, n_block_m_range, K):
@@ -330,6 +382,17 @@ def run_all():
         t2n_ref = ref_compute_token_to_node(cu)
         t2n = compute_token_to_node(cu)
         assert_tensors_equal(f"{name} token_to_node", t2n, t2n_ref)
+
+        # ---- fwd page_table ----
+        pt_ref, cuq_ref, cuk_ref, mq_ref, mk_ref = ref_build_fwd_page_table(cu, nr_ref, nnr_ref)
+        pt, cuq, cuk, mq, mk = _build_fwd_page_table(cu, nr, nnr, device=cu.device)
+        assert_tensors_equal(f"{name} fwd_page_table", pt, pt_ref)
+        assert_tensors_equal(f"{name} fwd_cu_seqlens_q", cuq, cuq_ref)
+        assert_tensors_equal(f"{name} fwd_cu_seqlens_k", cuk, cuk_ref)
+        if mq != mq_ref:
+            raise AssertionError(f"{name} fwd_max_seqlen_q: {mq} != {mq_ref}")
+        if mk != mk_ref:
+            raise AssertionError(f"{name} fwd_max_seqlen_k: {mk} != {mk_ref}")
 
         # ---- block_mask / q_block_n_range ---- at both fwd and bwd tile sizes
         for tag, (kBM, kBN) in [("fwd128", (128, 128)), ("bwd64x128", (64, 128))]:
