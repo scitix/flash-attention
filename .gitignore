@@ -38,3 +38,18 @@ venv
 
 # compile-time generated file
 flash_attn_config.py
+
+# Claude Code runtime state
+.claude/
+
+# Ad-hoc backups / trash bins (durable cluster-pod workflow lives in
+# _pytest_runner_in_pod.sh / _precompute_refactor_in_pod.sh; see
+# CLUSTER_SUBMIT_GUIDE.md).
+.backup_uncommitted/
+.trash-*/
+**/.trash-*/
+
+# Large test fixtures (captured tensors from real-model dumps). Loaded by
+# hopper/test_flash_attn_tree.py; tests pytest.skip gracefully when absent.
+# Fetch or regenerate via hopper/upstream_repro/reproduce.py.
+hopper/upstream_repro/dumps/
