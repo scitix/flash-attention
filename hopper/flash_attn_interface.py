@@ -1664,6 +1664,27 @@ def compute_block_mask(
     return block_mask, q_block_n_range
 
 
+# Compile-disable helper: keep `precompute_tree_metadata` outside any
+# torch.compile trace region. Without this, different per-micro-batch trie
+# geometries (varying N / max_depth / max_visible_k) were triggering Dynamo
+# guard misses and per-geometry cudagraph recaptures, whose private pools
+# pinned ~20 GB worst-case workspaces on pg4-intra (§11 of
+# FA3_TREE_PRECOMPUTE_MEMORY_REGRESSION.md). Combined with the
+# page_table_fwd.clone() below, this lands pg1 + pg4-intra + pg8-intra
+# (one rank each aside) back to the iter-3 baseline; see handoff
+# FA3_PG4_INTRA_EXPERIMENT_WHEELS.md for the 10-wheel bisect matrix.
+try:
+    _fa3_compiler_disable = torch.compiler.disable
+except AttributeError:  # pragma: no cover — older torch without torch.compiler
+    try:
+        import torch._dynamo as _dyn
+        _fa3_compiler_disable = _dyn.disable
+    except Exception:
+        def _fa3_compiler_disable(fn, **_):
+            return fn
+
+
+@_fa3_compiler_disable
 def precompute_tree_metadata(
     cu_node_lens: torch.Tensor,         # [N+1], int32
     node_parent: torch.Tensor,          # [N], int32
@@ -1730,7 +1751,16 @@ def precompute_tree_metadata(
     page_table_fwd, cu_q_tensor, cu_k_tensor, fwd_max_q, fwd_max_k = _build_fwd_page_table(
         cu_node_lens, node_ranges, node_num_ranges, device
     )
-    result["fwd_page_table"] = page_table_fwd
+    # Clone page_table_fwd so the returned storage is a fresh allocation not
+    # carved from _build_fwd_page_table's scratch lineage. Empirically: with
+    # the @compiler.disable above, cloning the GB-scale page_table_fwd keeps
+    # pg8-intra peak at the iter-3 baseline; without the clone pg8-intra
+    # regresses by +20 GB (see FA3_PG4_INTRA_EXPERIMENT_WHEELS handoff note,
+    # 10-wheel bisect matrix). Memcpy cost is O(N × max_visible_k × 4) bytes
+    # per call — ~100 μs on pg8-intra (6 MB), ~400 μs on pg4-intra (320 MB),
+    # ~1.5 ms on pg1 (1 GB); only pg1 is noticeable at rollout level (~1.4 s).
+    result["fwd_page_table"] = page_table_fwd.clone()
+    del page_table_fwd
     result["fwd_cu_seqlens_q"] = cu_q_tensor
     result["fwd_cu_seqlens_k"] = cu_k_tensor
     result["fwd_max_seqlen_q"] = fwd_max_q
