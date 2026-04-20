@@ -1263,20 +1263,27 @@ def compute_node_attn_ranges(
             0,
         )
 
-    par = node_parent.to(torch.int64)
-    cu_i64 = cu_node_lens.to(torch.int64)
+    # Token positions (S ≤ 2^31) and node indices (N ≤ S) both fit in int32.
+    # scatter_reduce_ *indices* require int64, but values and arithmetic can
+    # stay int32, which halves every [N, D] and [N × max_groups] scratch
+    # tensor vs the earlier int64-throughout version.
+    par = node_parent if node_parent.dtype == torch.int32 else node_parent.to(torch.int32)
+    cu_i32 = cu_node_lens if cu_node_lens.dtype == torch.int32 else cu_node_lens.to(torch.int32)
 
     # Level-by-level parent-chain walk. Column d holds the ancestor of each node
     # at depth d (self at d=0). When the chain has terminated for some node, the
     # value is -1. We stop as soon as all nodes are at -1.
-    anc_cols: List[torch.Tensor] = [torch.arange(N, dtype=torch.int64, device=device)]
+    anc_cols: List[torch.Tensor] = [torch.arange(N, dtype=torch.int32, device=device)]
     current = anc_cols[0]
+    neg1_i32 = torch.full((1,), -1, dtype=torch.int32, device=device)
+    zero_i32 = torch.zeros(1, dtype=torch.int32, device=device)
     for _ in range(N):  # cap: tree depth ≤ N by construction
         alive = current >= 0
         if not bool(alive.any().item()):
             break
-        safe_cur = torch.where(alive, current, torch.zeros_like(current))
-        nxt = torch.where(alive, par[safe_cur], torch.full_like(current, -1))
+        # par requires int64 indexing in torch; cast only at gather time.
+        safe_cur = torch.where(alive, current, zero_i32.expand_as(current))
+        nxt = torch.where(alive, par[safe_cur.to(torch.int64)], neg1_i32.expand_as(current))
         anc_cols.append(nxt)
         current = nxt
 
@@ -1284,85 +1291,95 @@ def compute_node_attn_ranges(
     if (anc_cols[-1] == -1).all().item():
         anc_cols.pop()
     if not anc_cols:  # should never happen since col 0 is always valid
-        anc_cols.append(torch.arange(N, dtype=torch.int64, device=device))
-    anc_stack = torch.stack(anc_cols, dim=1)  # [N, D]
+        anc_cols.append(torch.arange(N, dtype=torch.int32, device=device))
+    anc_stack = torch.stack(anc_cols, dim=1)  # [N, D] int32
+    del anc_cols, current
     D = int(anc_stack.shape[1])
 
     # Gather (start, end) for each ancestor; use INF sentinel for the -1 slots so
     # they sort to the end and can be masked out by a single `< INF` comparison.
-    S_total = int(cu_i64[-1].item())
+    S_total = int(cu_i32[-1].item())
+    # INF fits in int32 as long as S_total < 2^31 - 1 (true by contract).
     INF = S_total + 1
-    safe_anc = torch.where(anc_stack >= 0, anc_stack, torch.zeros_like(anc_stack))
-    starts = cu_i64[safe_anc]
-    ends = cu_i64[safe_anc + 1]
     invalid = anc_stack < 0
+    safe_anc = torch.where(invalid, zero_i32.expand_as(anc_stack), anc_stack)
+    safe_anc_i64 = safe_anc.to(torch.int64)
+    starts = cu_i32[safe_anc_i64]        # [N, D] int32
+    ends = cu_i32[safe_anc_i64 + 1]      # [N, D] int32
+    del safe_anc, safe_anc_i64
+    inf_tensor = torch.full((1,), INF, dtype=torch.int32, device=device)
     if invalid.any().item():
-        starts = torch.where(invalid, torch.full_like(starts, INF), starts)
-        ends = torch.where(invalid, torch.full_like(ends, INF), ends)
+        starts = torch.where(invalid, inf_tensor.expand_as(starts), starts)
+        ends = torch.where(invalid, inf_tensor.expand_as(ends), ends)
 
-    sorted_starts, sort_idx = starts.sort(dim=1)  # [N, D]
-    sorted_ends = torch.gather(ends, 1, sort_idx)
-    sorted_valid = sorted_starts < INF  # [N, D]
+    sorted_starts, sort_idx = starts.sort(dim=1)                # [N, D] int32
+    sorted_ends = torch.gather(ends, 1, sort_idx)               # [N, D] int32
+    del starts, ends, sort_idx
+    sorted_valid = sorted_starts < INF                          # [N, D] bool
 
     # Merge adjacent / overlapping intervals via a D-round sequential scan
     # (D is small: it equals the max tree depth, typically < 20).
     # new_group_flag[:, d] = 1 iff interval d starts a fresh group.
-    new_group_flag = torch.zeros(N, D, dtype=torch.int64, device=device)
-    new_group_flag[:, 0] = sorted_valid[:, 0].to(torch.int64)
-    running_end = sorted_ends[:, 0].clone()
+    new_group_flag = torch.zeros(N, D, dtype=torch.int32, device=device)
+    new_group_flag[:, 0] = sorted_valid[:, 0].to(torch.int32)
+    running_end = sorted_ends[:, 0].clone()                     # [N] int32
     for d in range(1, D):
         cur_s = sorted_starts[:, d]
         cur_e = sorted_ends[:, d]
         valid_d = sorted_valid[:, d]
         extend = valid_d & (cur_s <= running_end)
-        new_group_flag[:, d] = (valid_d & ~extend).to(torch.int64)
+        new_group_flag[:, d] = (valid_d & ~extend).to(torch.int32)
         running_end = torch.where(
             extend,
             torch.maximum(running_end, cur_e),
             torch.where(valid_d, cur_e, running_end),
         )
+    del running_end
 
     # Group id per position: cumsum(new_group_flag) - 1. Invalid positions keep a
     # safe-index-0 placeholder; we'll mask them out of the scatter reductions.
-    group_id = new_group_flag.cumsum(dim=1) - 1  # [N, D]
-    safe_group_id = torch.where(sorted_valid, group_id, torch.zeros_like(group_id))
+    # int32 cumsum stays int32 when dtype= is specified; default would upcast to int64.
+    group_id = new_group_flag.cumsum(dim=1, dtype=torch.int32) - 1  # [N, D] int32
+    del new_group_flag
+    safe_group_id = torch.where(sorted_valid, group_id, zero_i32.expand_as(group_id))
     num_groups_per_row = torch.where(
-        sorted_valid, group_id + 1, torch.zeros_like(group_id)
-    ).amax(dim=1)  # [N]
+        sorted_valid, group_id + 1, zero_i32.expand_as(group_id)
+    ).amax(dim=1)  # [N] int32
+    del group_id
     max_groups = max(int(num_groups_per_row.max().item()), 1)
 
-    # Flatten [N, D] → [N*max_groups] for scatter_reduce.
-    flat_idx = (
-        torch.arange(N, dtype=torch.int64, device=device).unsqueeze(1) * max_groups
-        + safe_group_id
-    ).view(-1)
+    # Flatten [N, D] → [N*max_groups] for scatter_reduce. scatter_reduce_
+    # requires int64 *indices*, so flat_idx is the one place we pay the 2x.
+    n_row = torch.arange(N, dtype=torch.int64, device=device).unsqueeze(1)
+    flat_idx = (n_row * max_groups + safe_group_id.to(torch.int64)).view(-1)
+    del n_row, safe_group_id
     starts_src = torch.where(
-        sorted_valid, sorted_starts, torch.full_like(sorted_starts, INF)
+        sorted_valid, sorted_starts, inf_tensor.expand_as(sorted_starts)
     ).view(-1)
     ends_src = torch.where(
-        sorted_valid, sorted_ends, torch.zeros_like(sorted_ends)
+        sorted_valid, sorted_ends, zero_i32.expand_as(sorted_ends)
     ).view(-1)
+    del sorted_starts, sorted_ends, sorted_valid
 
     group_starts = torch.full(
-        (N * max_groups,), INF, dtype=torch.int64, device=device
+        (N * max_groups,), INF, dtype=torch.int32, device=device
     )
-    group_ends = torch.zeros(N * max_groups, dtype=torch.int64, device=device)
+    group_ends = torch.zeros(N * max_groups, dtype=torch.int32, device=device)
     group_starts.scatter_reduce_(0, flat_idx, starts_src, reduce="amin", include_self=True)
     group_ends.scatter_reduce_(0, flat_idx, ends_src, reduce="amax", include_self=True)
+    del flat_idx, starts_src, ends_src
 
     group_starts = group_starts.view(N, max_groups)
     group_ends = group_ends.view(N, max_groups)
 
     # Zero out slots past num_groups_per_row for a clean output.
-    col_idx = torch.arange(max_groups, dtype=torch.int64, device=device).unsqueeze(0)
-    valid_group = col_idx < num_groups_per_row.unsqueeze(1)  # [N, max_groups]
-    group_starts = torch.where(valid_group, group_starts, torch.zeros_like(group_starts))
-    group_ends = torch.where(valid_group, group_ends, torch.zeros_like(group_ends))
+    col_idx = torch.arange(max_groups, dtype=torch.int32, device=device).unsqueeze(0)
+    valid_group = col_idx < num_groups_per_row.unsqueeze(1)  # [N, max_groups] bool
+    group_starts = torch.where(valid_group, group_starts, zero_i32.expand_as(group_starts))
+    group_ends = torch.where(valid_group, group_ends, zero_i32.expand_as(group_ends))
 
-    node_ranges = torch.stack(
-        [group_starts.to(torch.int32), group_ends.to(torch.int32)], dim=-1
-    )  # [N, max_groups, 2]
-    node_num_ranges = num_groups_per_row.to(torch.int32)
+    node_ranges = torch.stack([group_starts, group_ends], dim=-1).contiguous()  # [N, max_groups, 2] int32
+    node_num_ranges = num_groups_per_row.contiguous()
     return node_ranges, node_num_ranges, max_groups
 
 
@@ -1554,10 +1571,21 @@ def compute_block_mask(
         # which yields overlap=0 for every k-block — no explicit mask needed.
         ov = (torch.minimum(re, kb_hi_row) - torch.maximum(rs, kb_lo_row)).clamp_(min=0)
         node_vis_count.add_(ov)
+        del ov
 
     # --- Step 2: Per-node boolean masks ---
-    node_sees_full = node_vis_count == kb_sizes.unsqueeze(0)  # [N, K]
-    node_sees_any = node_vis_count > 0                        # [N, K]
+    # Pack full/any into one int8 tensor so there's only one [N, K] live
+    # instead of two bool [N, K]. Bit 0 = sees_any, bit 1 = sees_full.
+    node_class = torch.where(
+        node_vis_count == kb_sizes.unsqueeze(0),
+        torch.full((1,), 3, dtype=torch.int8, device=device),
+        torch.where(
+            node_vis_count > 0,
+            torch.full((1,), 1, dtype=torch.int8, device=device),
+            torch.zeros(1, dtype=torch.int8, device=device),
+        ),
+    )  # [N, K] int8: 0=none, 1=partial, 3=full
+    del node_vis_count  # free [N, K] int32 (~4NK bytes) eagerly
 
     # --- Step 3: Per-Q-block node aggregation ---
     qb_first_pos = torch.arange(num_q_blocks, dtype=torch.int32, device=device) * kBlockM
@@ -1581,19 +1609,29 @@ def compute_block_mask(
         - cum_span[q_expanded.to(torch.int64)]
     )
     n_expanded = qb_first_nid[q_expanded.to(torch.int64)] + local_idx  # [total] int32
+    del span, cum_span, local_idx, qb_first_nid, qb_last_nid
 
-    # scatter_reduce_ requires int64 indices — cast only here.
+    # Single [total, K] gather, then split on-the-fly into any/full int8
+    # sources. Avoids materializing [N, K] bool × 2 which the previous
+    # variant kept alive through the scatter_reduce.
     n_expanded_i64 = n_expanded.to(torch.int64)
-    src_any = node_sees_any[n_expanded_i64].to(torch.int8)    # [total, K]
-    src_full = node_sees_full[n_expanded_i64].to(torch.int8)  # [total, K]
+    src_class = node_class[n_expanded_i64]                # [total, K] int8
+    del node_class, n_expanded_i64, n_expanded
+    src_any = (src_class & 1)                              # [total, K] int8: 0/1
+    # sees_full = (class >> 1). Use shift; int8 shift is well-defined here.
+    src_full = (src_class >> 1)                            # [total, K] int8: 0/1
+    del src_class
 
     idx2d = q_expanded.to(torch.int64).unsqueeze(1).expand(-1, num_k_blocks)
+    del q_expanded
     any_vis_i = torch.zeros(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
     all_full_i = torch.ones(num_q_blocks, num_k_blocks, dtype=torch.int8, device=device)
     any_vis_i.scatter_reduce_(0, idx2d, src_any, reduce="amax", include_self=True)
     all_full_i.scatter_reduce_(0, idx2d, src_full, reduce="amin", include_self=True)
+    del idx2d, src_any, src_full
     any_vis = any_vis_i.bool()    # [Q, K]
     all_full = all_full_i.bool()  # [Q, K]
+    del any_vis_i, all_full_i
 
     # --- Step 4: Classify block_mask ---
     qb_starts = qb_first_pos
@@ -1719,6 +1757,7 @@ def precompute_tree_metadata(
     # Pack [m_range (N,2), nomask_range (N,2)] along dim=0 → (2N, 2).
     # C++ offsets pointer by N*2 ints to access the nomask_range half.
     n_block_m_range_packed = torch.cat([n_block_m_range, n_block_nomask_range], dim=0).contiguous()
+    del n_block_m_range, n_block_nomask_range
     result["block_mask_bwd"] = block_mask_bwd
     result["n_block_m_range"] = n_block_m_range_packed
 
@@ -1808,16 +1847,24 @@ def _build_fwd_page_table(
         starts_exp = torch.repeat_interleave(starts_d, lens_d)   # [total_d] int32
         offs_exp = torch.repeat_interleave(offs_d, lens_d)       # [total_d] int32
         cum_lens_exp = torch.repeat_interleave(cum_lens, lens_d) # [total_d] int32
+        del cum_lens
 
         local_idx_d = (
             torch.arange(total_d, dtype=torch.int32, device=device) - cum_lens_exp
         )
+        del cum_lens_exp
         forest_row_d = starts_exp + local_idx_d  # [total_d] int32
+        del starts_exp
         col_d = offs_exp + local_idx_d           # [total_d] int32
+        del offs_exp, local_idx_d
 
         # Advanced indexing requires int64 — cast only at scatter time, after
         # all the scratch arithmetic has been done in int32.
-        page_table_fwd[n_exp.to(torch.int64), col_d.to(torch.int64)] = forest_row_d
+        n_exp_i64 = n_exp.to(torch.int64)
+        col_d_i64 = col_d.to(torch.int64)
+        del n_exp, col_d
+        page_table_fwd[n_exp_i64, col_d_i64] = forest_row_d
+        del n_exp_i64, col_d_i64, forest_row_d
 
     zero1 = torch.zeros(1, dtype=torch.int32, device=device)
     cu_q_tensor = torch.cat([zero1, q_len.cumsum(0, dtype=torch.int32)])
@@ -2061,16 +2108,20 @@ def compute_n_block_m_range(block_mask, num_q_blocks, num_k_blocks):
         n_block_m_range: [num_k_blocks, 2], int32
     """
     device = block_mask.device
+    # Q-block indices fit in int32 (num_q_blocks ≤ S/kBlockM < 2^31). The
+    # previous int64 scratch doubled every [Q, K] intermediate for no gain.
     nonzero = block_mask > 0                                                       # [Q, K]
     has_any = nonzero.any(dim=0)                                                   # [K]
-    m_idx = torch.arange(num_q_blocks, dtype=torch.int64, device=device).unsqueeze(1)  # [Q, 1]
-    big = torch.full((1, 1), num_q_blocks, dtype=torch.int64, device=device)
-    neg = torch.full((1, 1), -1, dtype=torch.int64, device=device)
-    first_m = torch.where(nonzero, m_idx, big).min(dim=0).values                   # [K]
-    last_m = torch.where(nonzero, m_idx, neg).max(dim=0).values                    # [K]
+    m_idx = torch.arange(num_q_blocks, dtype=torch.int32, device=device).unsqueeze(1)  # [Q, 1]
+    big = torch.full((1, 1), num_q_blocks, dtype=torch.int32, device=device)
+    neg = torch.full((1, 1), -1, dtype=torch.int32, device=device)
+    first_m = torch.where(nonzero, m_idx, big).amin(dim=0)                         # [K] int32
+    last_m = torch.where(nonzero, m_idx, neg).amax(dim=0)                          # [K] int32
+    del nonzero
     n_block_m_range = torch.zeros(num_k_blocks, 2, dtype=torch.int32, device=device)
-    n_block_m_range[:, 0] = torch.where(has_any, first_m, torch.zeros_like(first_m)).to(torch.int32)
-    n_block_m_range[:, 1] = torch.where(has_any, last_m + 1, torch.zeros_like(last_m)).to(torch.int32)
+    zero_i32 = torch.zeros(1, dtype=torch.int32, device=device)
+    n_block_m_range[:, 0] = torch.where(has_any, first_m, zero_i32.expand_as(first_m))
+    n_block_m_range[:, 1] = torch.where(has_any, last_m + 1, zero_i32.expand_as(last_m))
     return n_block_m_range
 
 
@@ -2107,54 +2158,72 @@ def compute_n_block_nomask_range(block_mask, n_block_m_range, num_k_blocks):
     num_q_blocks, K = block_mask.shape
     assert K == num_k_blocks
 
-    m_min = n_block_m_range[:, 0].to(torch.int64)  # [K]
-    m_max = n_block_m_range[:, 1].to(torch.int64)  # [K]
-    m_arange = torch.arange(num_q_blocks, dtype=torch.int64, device=device).unsqueeze(1)  # [Q, 1]
+    # Every [Q, K] scratch stays int32 — Q-block indices and run lengths fit
+    # comfortably in int32 (num_q_blocks ≤ S/kBlockM < 2^31). scatter_add_
+    # *indices* require int64, so flat_idx is the sole int64 intermediate.
+    m_min = n_block_m_range[:, 0]  # [K] int32
+    m_max = n_block_m_range[:, 1]  # [K] int32
+    m_arange = torch.arange(num_q_blocks, dtype=torch.int32, device=device).unsqueeze(1)  # [Q, 1]
     in_range = (m_arange >= m_min.unsqueeze(0)) & (m_arange < m_max.unsqueeze(0))         # [Q, K]
     is_two = (block_mask == 2) & in_range                                                 # [Q, K]
+    del in_range
 
     # Per-column "run id": cumsum of reset flag (= not-is_two). Rows with the
     # same run id inside one column form a contiguous block; the last reset
-    # before a run of trues starts the run.
-    reset = (~is_two).to(torch.int64)
-    grp = reset.cumsum(dim=0)  # [Q, K]
+    # before a run of trues starts the run. Force int32 cumsum (default would
+    # upcast to int64 and double the [Q, K] scratch).
+    reset = (~is_two).to(torch.int32)
+    grp = reset.cumsum(dim=0, dtype=torch.int32)  # [Q, K] int32
+    del reset
     # Per-column max run id (upper bound on the number of distinct groups).
     max_groups = int(grp.max().item()) + 1 if num_q_blocks > 0 else 1
 
     # Flatten (row_group, col) → linear index for scatter_add of per-group lengths.
-    k_arange = torch.arange(K, dtype=torch.int64, device=device).unsqueeze(0).expand(num_q_blocks, K)
-    flat_idx = (grp * K + k_arange).view(-1)
-    counts = torch.zeros(max_groups * K, dtype=torch.int64, device=device)
-    counts.scatter_add_(0, flat_idx, is_two.to(torch.int64).view(-1))
+    # grp × K can exceed int32 when Q × K > 2^31; use int64 only at the scatter
+    # boundary to cover that worst case safely. Below K = num_k_blocks: for
+    # S=40960 and kBlockN=128 → K=320, so max_groups×K stays tiny. For much
+    # larger trees (S>4M, K>4M) the int64 is genuinely needed.
+    k_arange_i32 = torch.arange(K, dtype=torch.int32, device=device)
+    flat_idx = (grp.to(torch.int64) * K + k_arange_i32.unsqueeze(0).to(torch.int64)).view(-1)
+    del grp  # flat_idx no longer needs grp; next uses run on is_two
+    counts = torch.zeros(max_groups * K, dtype=torch.int32, device=device)
+    counts.scatter_add_(0, flat_idx, is_two.to(torch.int32).view(-1))
+    del flat_idx
     counts = counts.view(max_groups, K)
 
-    best_len, best_grp = counts.max(dim=0)  # [K], [K]
+    # best_len: [K] int32; best_grp: [K] int64 from torch.max index convention.
+    best_len, best_grp = counts.max(dim=0)
+    del counts
 
-    # Recover the start row of the best group per column: first row where
-    # grp == best_grp AND is_two is True. Use argmin of a sentinel tensor
-    # with True rows holding their own index and False rows holding +inf.
-    is_best = (grp == best_grp.unsqueeze(0)) & is_two  # [Q, K]
-    sentinel = torch.full_like(m_arange, num_q_blocks).expand(num_q_blocks, K)
+    # Recover the start row of the best group per column. Rebuild grp lazily:
+    # we need it only for the `grp == best_grp` compare. Recomputing trades
+    # one extra cumsum against keeping [Q, K] int32 alive across the scatter.
+    grp = (~is_two).to(torch.int32).cumsum(dim=0, dtype=torch.int32)
+    is_best = (grp == best_grp.to(torch.int32).unsqueeze(0)) & is_two  # [Q, K]
+    del grp, is_two
+    sentinel_val = torch.full((1,), num_q_blocks, dtype=torch.int32, device=device)
     row_idx = m_arange.expand(num_q_blocks, K)
-    best_start = torch.where(is_best, row_idx, sentinel).min(dim=0).values  # [K]
+    best_start = torch.where(is_best, row_idx, sentinel_val.expand_as(row_idx)).amin(dim=0)  # [K] int32
+    del is_best
 
     has_run = best_len > 0
-    start_out = torch.where(has_run, best_start, m_max).to(torch.int32)
-    end_out = torch.where(has_run, best_start + best_len, m_max).to(torch.int32)
-    result = torch.stack([start_out, end_out], dim=-1)  # [K, 2]
+    start_out = torch.where(has_run, best_start, m_max)
+    end_out = torch.where(has_run, best_start + best_len, m_max)
+    result = torch.stack([start_out, end_out], dim=-1)  # [K, 2] int32
 
     # Defensive invariant check: every block in the selected run must be bm==2.
-    # Cheap (dominated by a single `all()` over the selected segments).
     if bool(has_run.any().item()):
+        zero_i32 = torch.zeros(1, dtype=torch.int32, device=device)
         sel_rows = best_start.unsqueeze(0) + torch.arange(
-            num_q_blocks, dtype=torch.int64, device=device
-        ).unsqueeze(1)  # [Q, K]
-        sel_within = sel_rows < (best_start + best_len).unsqueeze(0)  # [Q, K], True = inside run
+            num_q_blocks, dtype=torch.int32, device=device
+        ).unsqueeze(1)  # [Q, K] int32
+        sel_within = sel_rows < (best_start + best_len).unsqueeze(0)
         sel_valid_row = sel_rows < num_q_blocks
-        safe_rows = torch.where(sel_valid_row, sel_rows, torch.zeros_like(sel_rows))
-        k_idx = torch.arange(K, dtype=torch.int64, device=device).unsqueeze(0).expand_as(safe_rows)
-        vals = block_mask[safe_rows, k_idx]
+        safe_rows = torch.where(sel_valid_row, sel_rows, zero_i32.expand_as(sel_rows))
+        k_idx = k_arange_i32.unsqueeze(0).expand_as(safe_rows)
+        vals = block_mask[safe_rows.to(torch.int64), k_idx.to(torch.int64)]
         bad = sel_within & sel_valid_row & (vals != 2)
+        del sel_rows, sel_within, sel_valid_row, safe_rows, k_idx, vals
         if bool(bad.any().item()):
             bad_k = int(bad.any(dim=0).to(torch.int64).argmax().item())
             s = int(best_start[bad_k].item())
