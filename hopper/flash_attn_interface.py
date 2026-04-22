@@ -1574,18 +1574,12 @@ def compute_block_mask(
         del ov
 
     # --- Step 2: Per-node boolean masks ---
-    # Pack full/any into one int8 tensor so there's only one [N, K] live
-    # instead of two bool [N, K]. Bit 0 = sees_any, bit 1 = sees_full.
-    node_class = torch.where(
-        node_vis_count == kb_sizes.unsqueeze(0),
-        torch.full((1,), 3, dtype=torch.int8, device=device),
-        torch.where(
-            node_vis_count > 0,
-            torch.full((1,), 1, dtype=torch.int8, device=device),
-            torch.zeros(1, dtype=torch.int8, device=device),
-        ),
-    )  # [N, K] int8: 0=none, 1=partial, 3=full
-    del node_vis_count  # free [N, K] int32 (~4NK bytes) eagerly
+    # Pack full/any into one int8 [N, K] instead of two bool [N, K]. Bit 0 =
+    # sees_any, bit 1 = sees_full (full implies any, so encoding is 0/1/3).
+    sees_any = (node_vis_count > 0).to(torch.int8)
+    sees_full = (node_vis_count == kb_sizes.unsqueeze(0)).to(torch.int8)
+    node_class = (sees_full << 1) | sees_any  # [N, K] int8: 0=none, 1=partial, 3=full
+    del node_vis_count, sees_any, sees_full
 
     # --- Step 3: Per-Q-block node aggregation ---
     qb_first_pos = torch.arange(num_q_blocks, dtype=torch.int32, device=device) * kBlockM
@@ -1664,27 +1658,11 @@ def compute_block_mask(
     return block_mask, q_block_n_range
 
 
-# Compile-disable helper: keep `precompute_tree_metadata` outside any
-# torch.compile trace region. Without this, different per-micro-batch trie
-# geometries (varying N / max_depth / max_visible_k) were triggering Dynamo
-# guard misses and per-geometry cudagraph recaptures, whose private pools
-# pinned ~20 GB worst-case workspaces on pg4-intra (§11 of
-# FA3_TREE_PRECOMPUTE_MEMORY_REGRESSION.md). Combined with the
-# page_table_fwd.clone() below, this lands pg1 + pg4-intra + pg8-intra
-# (one rank each aside) back to the iter-3 baseline; see handoff
-# FA3_PG4_INTRA_EXPERIMENT_WHEELS.md for the 10-wheel bisect matrix.
-try:
-    _fa3_compiler_disable = torch.compiler.disable
-except AttributeError:  # pragma: no cover — older torch without torch.compiler
-    try:
-        import torch._dynamo as _dyn
-        _fa3_compiler_disable = _dyn.disable
-    except Exception:
-        def _fa3_compiler_disable(fn, **_):
-            return fn
-
-
-@_fa3_compiler_disable
+# Keep precompute_tree_metadata outside any torch.compile trace. Per-call
+# trie geometry (N / max_depth / max_visible_k) varies, so tracing it
+# triggers Dynamo guard misses and per-geometry cudagraph recaptures whose
+# private pools pin large scratch workspaces.
+@torch.compiler.disable
 def precompute_tree_metadata(
     cu_node_lens: torch.Tensor,         # [N+1], int32
     node_parent: torch.Tensor,          # [N], int32
@@ -1751,14 +1729,10 @@ def precompute_tree_metadata(
     page_table_fwd, cu_q_tensor, cu_k_tensor, fwd_max_q, fwd_max_k = _build_fwd_page_table(
         cu_node_lens, node_ranges, node_num_ranges, device
     )
-    # Clone page_table_fwd so the returned storage is a fresh allocation not
-    # carved from _build_fwd_page_table's scratch lineage. Empirically: with
-    # the @compiler.disable above, cloning the GB-scale page_table_fwd keeps
-    # pg8-intra peak at the iter-3 baseline; without the clone pg8-intra
-    # regresses by +20 GB (see FA3_PG4_INTRA_EXPERIMENT_WHEELS handoff note,
-    # 10-wheel bisect matrix). Memcpy cost is O(N × max_visible_k × 4) bytes
-    # per call — ~100 μs on pg8-intra (6 MB), ~400 μs on pg4-intra (320 MB),
-    # ~1.5 ms on pg1 (1 GB); only pg1 is noticeable at rollout level (~1.4 s).
+    # Clone so the returned storage does not share an allocator block with
+    # _build_fwd_page_table's scratch. Leaving them sharing regresses peak
+    # memory by several GB on large trees; the memcpy cost (O(N·max_visible_k·4B))
+    # is trivial by comparison.
     result["fwd_page_table"] = page_table_fwd.clone()
     del page_table_fwd
     result["fwd_cu_seqlens_q"] = cu_q_tensor
