@@ -15,38 +15,27 @@
 | `hopper/flash_api.cpp` | mha_fwd_tree + mha_bwd_tree（torch < 2.9 路径） |
 | `hopper/flash_attn_interface.py` | fwd/bwd Python API + tile size + host 预计算 |
 | `hopper/test_flash_attn_tree.py` | fwd/bwd 正确性 + varlen 等价性测试 |
+| `hopper/tree_test_utils.py` | 测试共享：topology factories / reference impl / fixture registry |
+| `hopper/tree_precision_bounds.py` | 测试共享：vs_varlen / vs_fp32_ref 的精度容差 |
 | `hopper/benchmark_tree.py` | benchmark（varlen baseline） |
-| `hopper/build_test_tree.sh` | 一键编译+测试脚本 |
-| `run_tree.sh` | 一键 build/test/bench 辅助脚本 |
 
 ## 编译与测试
 
-统一使用 `run_tree.sh`：
+编译使用与 `hopper/setup.py` 同一组 `FLASH_ATTENTION_DISABLE_*` 环境变量，
+启用 `VARLEN`、`PAGEDKV`、`PACKGQA`，关闭无关 head dim 与 fp16/fp8。
 
 ```bash
-# 查看 GPU 状态
-./run_tree.sh gpu
+cd hopper && python setup.py build_ext --inplace
 
-# 编译
-./run_tree.sh build
+# 全部测试
+pytest hopper/test_flash_attn_tree.py -v
 
-# 测试
-./run_tree.sh test-all                       # 全部测试
-./run_tree.sh test -k "backward"             # backward only
-./run_tree.sh test -k "varlen"               # varlen 等价性
-./run_tree.sh test -k "forward"              # forward only
-
-# 编译 + 测试
-./run_tree.sh build-test                     # 编译 + 全部测试
-./run_tree.sh build-test-fwd                 # 编译 + forward 测试
-./run_tree.sh build-test-bwd                 # 编译 + backward 测试
+# 按 marker / 关键字筛选
+pytest hopper/test_flash_attn_tree.py -m downstream_regression
+pytest hopper/test_flash_attn_tree.py -k "backward"
+pytest hopper/test_flash_attn_tree.py -k "varlen"
 
 # Benchmark
-./run_tree.sh bench --seqlens 512 1024 2048 4096
-./run_tree.sh bench --bwd --seqlens 512 1024 2048
-
-# Grid Benchmark（序列长度 x 压缩比 x 树深度）
-./run_tree.sh bench-grid                     # forward 全网格
-./run_tree.sh bench-grid --bwd               # backward 全网格
-./run_tree.sh bench-grid --grid-seqlens 65536 --grid-compressions 0.5 0.8 --grid-depths 2 6
+python hopper/benchmark_tree.py --seqlens 512 1024 2048 4096
+python hopper/benchmark_tree.py --bwd --seqlens 512 1024 2048
 ```

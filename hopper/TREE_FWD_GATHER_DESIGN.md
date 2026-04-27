@@ -181,7 +181,7 @@ The TMA approach's bottleneck is copying forest pages into the contiguous buffer
 
 ### Backward pass
 
-Same fp32 non-associativity issue exists in backward (dQ, dK, dV). Forward fix alone likely sufficient for training stability. See `TREE_ATTENTION_PRECISION_FIX.md` for backward analysis.
+Same fp32 non-associativity issue exists in backward (dQ, dK, dV). Forward fix alone likely sufficient for training stability.
 
 ---
 

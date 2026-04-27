@@ -87,13 +87,14 @@ NodeRanges，stack 就从 232B 暴涨到 2272B — CUDA 寄存器分配是 per-k
 
 ```bash
 # Forward 全网格
-./run_tree.sh bench-grid
+python hopper/benchmark_tree.py --grid
 
 # Forward + Backward
-./run_tree.sh bench-grid --bwd
+python hopper/benchmark_tree.py --grid --bwd
 
 # 自定义参数（含 FA2 baseline）
-./run_tree.sh bench-grid --grid-seqlens 65536 131072 262144 \
+python hopper/benchmark_tree.py --grid \
+    --grid-seqlens 65536 131072 262144 \
     --grid-compressions 0.5 0.65 0.8 \
     --grid-depths 2 --grid-branches 8
 ```
