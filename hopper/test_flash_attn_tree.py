@@ -571,20 +571,16 @@ def test_flash_attn_tree_mixed_leaf_lengths(forest_name, heads, use_precomputed,
 # Section 3 — Downstream regression fixtures
 # ============================================================================
 #
-# Tests that load real captures from the slime-trainer pipeline or the
-# upstream_repro/dumps/ tree. Each test traces back to a specific bug
-# report + fix commit via tree_test_utils.DOWNSTREAM_FIXTURE_INDEX, so a
-# failure here means a re-introduction of a known bug, not a brand-new
-# investigation.
+# Tests that load real captures from the slime-trainer pipeline. Each test
+# traces back to a specific bug report + fix commit via
+# tree_test_utils.DOWNSTREAM_FIXTURE_INDEX, so a failure here means a
+# re-introduction of a known bug, not a brand-new investigation.
 #
 # Select with:  pytest -m downstream_regression
 #
-# Fixture provenance + fix commits:
-#   hopper/test_data_mixed_leaf_lens.pt         BUG_REPORT_MIXED_LEAF_LENGTHS
-#                                                fix 160625cd (fwd paged-gather)
-#   upstream_repro/dumps/tree_fa3_abmin_*.pt    upstream_repro/README.md
-#                                                fix 160625cd (second-leaf output)
-#   upstream_repro/dumps/varlen_{bb,ab}_*.pt    paired baselines for above
+# Bug context: docs/tree_attention_precision.md
+# Fixture path conventions: upstream_repro/dumps/*.pt are gitignored binary
+# captures; pytest.skip cleanly when the path is not populated.
 #
 # Adding a regression here: register the fixture in
 # tree_test_utils.DOWNSTREAM_FIXTURE_INDEX first, then reference it by

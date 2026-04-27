@@ -1,11 +1,8 @@
 """Shared utilities for FA3 tree-attention tests.
 
 Split out of ``test_flash_attn_tree.py`` so the reference implementations,
-topology factories, fuzz generator, and downstream-fixture registry can
-all be imported from both the pytest suite and standalone reproducers
-(e.g. ``upstream_repro/reproduce.py``) without forcing those callers to
-`from test_flash_attn_tree import ...`, which turned the test module into
-an implicit library.
+topology factories, fuzz generator, and downstream-fixture registry are
+importable as a library without pulling in the pytest suite.
 
 Layout
 ------
@@ -32,7 +29,8 @@ Layout
 5. **Downstream fixture registry** (:data:`DOWNSTREAM_FIXTURE_INDEX`) —
    lookup table of .pt / .json capture files from real slime-trainer
    runs, with provenance, matching bug report, and fix commit. Used by
-   Section 3 regression tests and by ``upstream_repro/reproduce.py``.
+   Section 3 regression tests. Each fixture's bug context is documented
+   in ``docs/tree_attention_precision.md``.
 """
 from __future__ import annotations
 
@@ -562,7 +560,7 @@ DOWNSTREAM_FIXTURE_INDEX: List[DownstreamFixture] = [
             "(cu_node_lens, node_parent) the slime trie builder + DP=2 "
             "load balancer emits for those three samples."
         ),
-        matching_bug_report="BUG_REPORT_MIXED_LEAF_LENGTHS.md",
+        matching_bug_report="docs/tree_attention_precision.md",
         fix_commit="160625cd",  # "fix: tree attention forward precision — varlen+paged KV gather for bitwise match"
     ),
     DownstreamFixture(
@@ -574,9 +572,9 @@ DOWNSTREAM_FIXTURE_INDEX: List[DownstreamFixture] = [
             "hook in Megatron's _FA3TreeAttnFunc.forward at "
             "layer_number=1 on the ab_min trie. Packed tensor is "
             "[1, 12288, H, D] with cu_node_lens=[0,727,3548,12288], "
-            "node_parent=[-1,0,0]."
+            "node_parent=[-1,0,0]. See docs/tree_attention_precision.md §1."
         ),
-        matching_bug_report="upstream_repro/README.md",
+        matching_bug_report="docs/tree_attention_precision.md",
         fix_commit="160625cd",
     ),
     DownstreamFixture(
@@ -588,7 +586,7 @@ DOWNSTREAM_FIXTURE_INDEX: List[DownstreamFixture] = [
             "leaf expanded as a single varlen sequence with dp-sync pad. "
             "Tree+B should match varlen+B on the B positions exactly."
         ),
-        matching_bug_report="upstream_repro/README.md",
+        matching_bug_report="docs/tree_attention_precision.md",
         fix_commit="160625cd",
     ),
     DownstreamFixture(
@@ -597,11 +595,9 @@ DOWNSTREAM_FIXTURE_INDEX: List[DownstreamFixture] = [
         kind="fwd_io",
         provenance=(
             "Paired baseline for qwen3_1p7b_layer1_abmin_tree: A+B "
-            "packed into the same varlen call (dynamic batching). "
-            "Full 232-sample acceptance criterion in upstream_repro/"
-            "post_fix_verification.md."
+            "packed into the same varlen call (dynamic batching)."
         ),
-        matching_bug_report="upstream_repro/README.md",
+        matching_bug_report="docs/tree_attention_precision.md",
         fix_commit="160625cd",
     ),
     DownstreamFixture(
