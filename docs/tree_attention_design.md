@@ -23,14 +23,14 @@
 | 决策 | 选择 | 理由 |
 |------|------|------|
 | 编译期 vs 运行时分发 | 编译时 `Is_tree` 模板参数 + 运行时 `max_depth` 分发 | `if constexpr (Is_tree)` 保证非 tree kernel **零开销**；`kMaxDepth` 特化 (2/4/8/16) 按实际深度选择最优寄存器分配 |
-| Host 预计算位置 | Python 侧 + GPU 矢量化 | 数据量小 (~200 KB)；refactor 后 fully-on-device，单次 4200 ms → 3.83 ms |
+| Host 预计算位置 | Python 侧 + GPU 矢量化 | 数据量小；refactor 后 fully-on-device，把原本 Python loop 的延迟降到可忽略 |
 | API 文件 | `flash_api_stable.cpp` | torch ≥ 2.9.1 走 stable ABI，老路径在 `flash_api.cpp` 兜底 |
 | Tile size | `get_tile_size_fwd/bwd_sm90()` 动态计算 | 必须与 kernel 内 `tile_size.h` 完全一致 |
 | PackGQA | GQA 时启用 | Python 侧把 `block_mask`/`q_block_n_range` 扩展到 packed 空间，kernel 侧 `to_seq_pos()` 转回 sequence position |
 | Tile scheduler | `SingleTileScheduler` (tree)，`PersistentScheduler` (非 tree) | tree mainloop 假设 CTA-tile 1:1 映射，persistent scheduler 在空 tile 下的 NamedBarrier 状态不一致 |
 | Cluster mode | `ClusterM=1` (tree)，正常 cluster (非 tree) | 两 CTA 的 `block_mask` 不同会导致 cross-CTA barrier 死锁 |
-| Forward `is_causal` | true | tree 路径与 causal 路径运行时互斥，可借用 causal tile size (`kBlockN=128` 优于 non-causal 的 176) |
-| Backward `is_causal` | false | non-causal `kBlockM=80` > causal `kBlockM=64`，迭代次数更少 |
+| Forward `is_causal` | true | tree 路径与 causal 路径运行时互斥，借用 causal tile size 拿到更优的 `kBlockN` |
+| Backward `is_causal` | false | non-causal 的 `kBlockM` 更大，迭代次数更少 |
 | Backward `window_size` | `-1` | 避免 `is_local=true` 误触发 |
 | `block_mask` fully-visible 判定 | 取所有节点可见集的**交集** | Q-block 跨 node 边界时，每个节点的可见集可能不同 |
 
@@ -55,7 +55,7 @@ Backward 寄存器极度紧张直接决定了它的实现路径（无状态 `__n
 |----|------|-------------|
 | 0 | 完全不可见 | **skip**：跳过所有 GEMM，仅维护 pipeline sync 和 barrier |
 | 1 | 部分可见（需 element-level tree mask） | `apply()`：`load_node_ranges()` + `is_visible()` + causal 检查 |
-| 2 | 完全可见 | 无 mask，直接计算（hot path，92–98% 迭代落在此处）|
+| 2 | 完全可见 | 无 mask，直接计算（hot path，绝大多数迭代落在此处）|
 | 3 | 所有 K token 对所有 Q node 可见，但有 causal 边界 | `apply_causal_only()`：仅 `col > row` 检查，省去 node range 加载 |
 
 Forward 和 Backward 都用 3-branch dispatch：bm==0 / bm==2 / bm==1or3。bm==1 与

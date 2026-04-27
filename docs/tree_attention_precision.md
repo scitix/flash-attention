@@ -82,26 +82,25 @@ tree forest layout:         [prefix(727) | leaf1(2821) | leaf2(8740)] 共 12288 
 forest 的非连续位置 **gather** K/V 进 varlen 看到的同一份逻辑 K-block 布局，
 让 online softmax 的 `row_max` / `row_sum` / O 走完全相同的 fp32 计算路径。
 
-### 已实现/已评估的方案
+### 已评估的方案及结论
 
-所有方案在 abmin dump（H=8, H_kv=4, D=128, prefix=727, leaf1=2821, leaf2=8740）上验证。
-Benchmark：H=16, H_kv=16, D=128, 8 branches, H100。Ratio = `varlen_time / tree_time`（>1 表示 tree 更快）。
+排查时评估了 5 种 gather 策略，全部能做到 bitwise 等价于 varlen，区别在 **prefix
+复制** 和 **per-call overhead**：
 
-| 方案 | 正确性 | 65k/50% | 131k/50% | Prefix 复制 | 瓶颈 |
-|------|-------|---------|----------|------------|------|
-| 老 tree kernel | 1-ULP 差 | 1.11x | 1.12x | 无 | — |
-| 1. Python gather + varlen | ✅ bitwise | 0.72x | 0.88x | 有（Kx）| prefix 复制 + cp.async |
-| **2. cp.async paged (page_size=1)** | ✅ bitwise | 0.72x | 0.88x | **无** | cp.async 带宽 |
-| 3. TMA + Python scratch | ✅ bitwise | 0.19x | 0.34x | 无 | Python 循环 |
-| 4. TMA + `index_select` | ✅ bitwise | 0.37x | 0.59x | 无 | `torch.cat` 分配 |
-| 5. TMA + prealloc buffer | ✅ bitwise | 0.40x | 0.60x | 无 | forest copy 到 TMA buffer |
+| # | 方案 | Prefix 复制 | 主要 overhead |
+|---|------|------------|--------------|
+| 1 | Python gather + varlen | 有（每叶子复制一份 prefix）| prefix 复制 + cp.async 加载 |
+| **2** | **cp.async paged (page_size=1)** | **无** | cp.async 带宽 |
+| 3 | TMA + Python scratch 组装 | 无 | Python 循环组装 scratch 页 |
+| 4 | TMA + `index_select` 组装 | 无 | `torch.cat` 每次分配新张量 |
+| 5 | TMA + 预分配 buffer + GPU scatter | 无 | 每次仍需把整个 forest 拷进 TMA buffer |
 
-**已落地的方案 = 2（cp.async paged，page_size=1）**：每个可见 K 位置作为一"页"，
-page_table 把逻辑位置映射到 forest row。bitwise 正确、零 prefix 复制。
+**已落地 = 方案 2（cp.async paged，page_size=1）**：每个可见 K 位置作为一"页"，
+page_table 把逻辑位置映射到 forest row，bitwise 正确、零 prefix 复制。
 
-**关键发现**：所有 TMA 方案（3–5）都比 cp.async 慢，尽管 TMA 单 block 带宽是
-cp.async 的 ~4x。原因：TMA 需要单一连续张量作 descriptor source，被迫每次把整个
-forest 复制到扩展 buffer（~12 MB）。这次 O(S) memcpy 抵消了 TMA 的带宽优势。
+**关键发现**：所有 TMA 方案（3–5）都比 cp.async 慢，尽管 TMA 单 block 带宽显著
+高于 cp.async。原因：TMA 需要单一连续张量作 descriptor source，被迫每次把整个
+forest 复制到扩展 buffer（O(S) memcpy）。这次 memcpy 的开销抵消了 TMA 的带宽优势。
 cp.async 通过 page_table 直接读原始 forest K 张量，零拷贝。
 
 ### 必需的 kernel 修复（让 varlen + paged KV 组合可用）
