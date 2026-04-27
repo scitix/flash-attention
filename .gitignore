@@ -39,7 +39,7 @@ venv
 # compile-time generated file
 flash_attn_config.py
 
-# Large test fixtures (captured tensors from real-model dumps). Loaded by
-# hopper/test_flash_attn_tree.py; tests pytest.skip gracefully when absent.
-# Fetch or regenerate via hopper/upstream_repro/reproduce.py.
+# Large test fixtures (captured tensors from real-model dumps). Drop-zone
+# for the .pt files referenced by hopper/tree_test_utils.py
+# DOWNSTREAM_FIXTURE_INDEX; tests pytest.skip gracefully when absent.
 hopper/upstream_repro/dumps/
