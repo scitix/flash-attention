@@ -820,8 +820,10 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         CHECK_DEVICE(cu_seqlens_k); CHECK_CONTIGUOUS(cu_seqlens_k);
         STD_TORCH_CHECK(cu_seqlens_k.scalar_type() == torch::headeronly::ScalarType::Int, "cu_seqlens_k must have dtype torch.int32");
         STD_TORCH_CHECK(max_seqlen_k_.has_value(), "max_seqlen_k must be provided if cu_seqlens_k is provided");
-        STD_TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then page table is not supported");
-        STD_TORCH_CHECK(!kv_batch_idx_.has_value(), "If cu_seqlens_k is passed in, then page table is not supported");
+        // Allow varlen + paged KV for tree attention gather (page_size=1, each
+        // page is a single token, page_table encodes logical→physical mapping).
+        // STD_TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then page table is not supported");
+        STD_TORCH_CHECK(!kv_batch_idx_.has_value(), "If cu_seqlens_k is passed in, then kv_batch_idx is not supported");
     }
 
     const int batch_size = !is_varlen_q ? q.size(0) : cu_seqlens_q.size(0) - 1;
@@ -989,6 +991,12 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     if (paged_KV) {
         params.page_table = static_cast<int*>(page_table.data_ptr());
         params.page_table_batch_stride = page_table.stride(0);
+        // For varlen + paged KV (tree gather): k_batch_stride serves as the
+        // page stride in PagedKVManager. It's normally set when cu_seqlens_k
+        // is absent, but with varlen + paged we need both cu_seqlens_k (for
+        // per-sequence K lengths) AND k_batch_stride (for page addressing).
+        params.k_batch_stride = k.stride(0);
+        params.v_batch_stride = v.stride(0);
     }
     params.page_size = page_size;
     params.num_pages = num_pages;
@@ -1752,6 +1760,454 @@ mha_combine(Tensor out_partial,         // num_splits x batch_size x seqlen x nu
     return {out, softmax_lse};
 }
 
+std::vector<Tensor>
+mha_fwd_tree(Tensor q,            // (1, S, H, D)
+             Tensor k,            // (1, S, H_kv, D)
+             Tensor v,            // (1, S, H_kv, D_v)
+             Tensor node_ranges,  // (N, max_depth, 2), int32
+             Tensor node_num_ranges,  // (N,), int32
+             Tensor token_to_node,    // (S,), int32
+             Tensor block_mask_tensor,    // (num_q_blocks, num_k_blocks), uint8
+             Tensor q_block_n_range,  // (num_q_blocks, 2), int32
+             int64_t max_depth_val,
+             int64_t num_nodes_val,
+             std::optional<Tensor> out_,
+             std::optional<double> softmax_scale_,
+             double softcap
+             ) {
+    auto dprops = get_device_prop();
+    STD_TORCH_CHECK(dprops->major >= 9, "Tree attention requires Hopper GPUs (SM90+).");
+
+    auto q_type = q.scalar_type();
+    STD_TORCH_CHECK(q_type == torch::headeronly::ScalarType::Half || q_type == torch::headeronly::ScalarType::BFloat16,
+                "Tree attention only supports fp16 and bf16");
+
+    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(node_ranges); CHECK_DEVICE(node_num_ranges);
+    CHECK_DEVICE(token_to_node); CHECK_DEVICE(block_mask_tensor); CHECK_DEVICE(q_block_n_range);
+
+    STD_TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+
+    STD_TORCH_CHECK(q.dim() == 4 && q.size(0) == 1, "q must be (1, S, H, D)");
+    STD_TORCH_CHECK(k.dim() == 4 && k.size(0) == 1, "k must be (1, S, H_kv, D)");
+    STD_TORCH_CHECK(v.dim() == 4 && v.size(0) == 1, "v must be (1, S, H_kv, D_v)");
+
+    int const batch_size = 1;
+    int const seqlen = q.size(1);
+    int const num_heads = q.size(2);
+    int const head_size = q.size(3);
+    int const num_heads_k = k.size(2);
+    int const head_size_v = v.size(3);
+
+    STD_TORCH_CHECK(head_size % 8 == 0, "head_size must be a multiple of 8");
+    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+    int const head_size_rounded = round_multiple(head_size, 32);
+    int const head_size_v_rounded = round_multiple(head_size_v, 32);
+    int const seqlen_rounded = round_multiple(seqlen, 128);
+
+    STD_TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+
+    Tensor out;
+    if (out_.has_value()) {
+        out = out_.value();
+        CHECK_DEVICE(out);
+        STD_TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
+    } else {
+        out = torch::stable::new_empty(q, {batch_size, seqlen, num_heads, head_size_v}, std::nullopt);
+    }
+    Tensor softmax_lse = torch::stable::new_empty(q, {batch_size, num_heads, seqlen}, std::make_optional(torch::headeronly::ScalarType::Float));
+
+    float softmax_scale = softmax_scale_.value_or(1.0 / std::sqrt(float(head_size)));
+
+    Flash_fwd_params params;
+    memset(&params, 0, sizeof(params));
+
+    params.q_ptr = q.data_ptr();
+    params.k_ptr = k.data_ptr();
+    params.v_ptr = v.data_ptr();
+    params.o_ptr = out.data_ptr();
+
+    params.q_row_stride = q.stride(-3);
+    params.k_row_stride = k.stride(-3);
+    params.v_row_stride = v.stride(-3);
+    params.o_row_stride = out.stride(-3);
+    params.q_head_stride = q.stride(-2);
+    params.k_head_stride = k.stride(-2);
+    params.v_head_stride = v.stride(-2);
+    params.o_head_stride = out.stride(-2);
+    params.q_batch_stride = q.stride(0);
+    params.k_batch_stride = k.stride(0);
+    params.v_batch_stride = v.stride(0);
+    params.o_batch_stride = out.stride(0);
+    params.v_dim_stride = v.stride(-1);
+
+    params.b = batch_size;
+    params.h = num_heads;
+    params.h_k = num_heads_k;
+    params.seqlen_q = seqlen;
+    params.seqlen_k = seqlen;
+    params.total_q = seqlen;
+    params.total_k = seqlen;
+    params.d = head_size;
+    params.d_rounded = head_size_rounded;
+    params.dv = head_size_v;
+    params.dv_rounded = head_size_v_rounded;
+    params.seqlen_q_rounded = seqlen_rounded;
+    params.seqlen_k_rounded = seqlen_rounded;
+
+    params.scale_softmax = softmax_scale;
+    params.softcap = softcap;
+
+    params.softmax_lse_ptr = softmax_lse.data_ptr();
+
+    params.is_bf16 = q_type == torch::headeronly::ScalarType::BFloat16;
+    params.is_fp32 = false;
+    params.is_e4m3 = false;
+    // Use causal kernel path for tree attention: gets optimal tile sizes
+    // (kBlockN=128 vs 176 for hdim=128) and enables early-exit optimizations.
+    // Tree mask (params.is_tree) overrides causal masking at runtime.
+    params.is_causal = true;
+    params.is_local = false;
+    params.is_rotary_interleaved = false;
+    params.window_size_left = -1;
+    params.window_size_right = 0;
+    params.attention_chunk = 0;
+
+    params.num_splits = 1;
+    params.arch = dprops->major * 10 + dprops->minor;
+    params.num_sm = dprops->multiProcessorCount;
+    // PackGQA for tree attention: always enable when GQA (num_heads != num_heads_k).
+    // block_mask and q_block_n_range are expanded to packed (seqlen * qhead_per_khead)
+    // space on the Python side. Element-level masking converts packed rows back to
+    // sequence positions via qhead_per_khead_divmod for token_to_node lookup.
+    // Must match Python-side decision to expand metadata.
+    params.pack_gqa = num_heads != num_heads_k;
+    // Tree attention silently produced wrong output when GQA was used with a
+    // build that had FLASHATTENTION_DISABLE_PACKGQA=TRUE: the python side
+    // expanded block_mask / q_block_n_range into packed (seqlen *
+    // qhead_per_khead) m-block space, but PACKGQA_SWITCH (static_switch.h)
+    // hard-codes PackGQA=false in such builds, so the kernel iterated those
+    // metadata arrays in sequence-only m-block space, indexing the wrong
+    // rows. Mirror the varlen mha_fwd guard at flash_api_stable.cpp:1225 so
+    // this hard-errors instead of returning garbage.
+    #ifdef FLASHATTENTION_DISABLE_PACKGQA
+    STD_TORCH_CHECK(!params.pack_gqa, "This flash attention build does not support pack_gqa for tree attention. "
+                                      "Rebuild flash_attn_3 without FLASH_ATTENTION_DISABLE_PACKGQA=TRUE to use tree attention with GQA/MQA (num_heads != num_heads_k).");
+    #endif
+
+    params.p_dropout = 1.0f;
+    params.p_dropout_in_uint8_t = 255;
+    params.rp_dropout = 1.0f;
+
+    // Tree mask params
+    params.is_tree = true;
+    params.node_ranges = static_cast<int*>(node_ranges.data_ptr());
+    params.node_num_ranges = static_cast<int*>(node_num_ranges.data_ptr());
+    params.token_to_node = static_cast<int*>(token_to_node.data_ptr());
+    params.block_mask = static_cast<uint8_t*>(block_mask_tensor.data_ptr());
+    params.q_block_n_range = static_cast<int*>(q_block_n_range.data_ptr());
+    params.max_depth = static_cast<int>(max_depth_val);
+    params.num_nodes = static_cast<int>(num_nodes_val);
+    params.num_k_blocks = block_mask_tensor.size(1);
+
+    // Initialize other pointers to nullptr (memset already did this, but be explicit)
+    params.cu_seqlens_q = nullptr;
+    params.cu_seqlens_k = nullptr;
+    params.cu_seqlens_knew = nullptr;
+    params.seqused_q = nullptr;
+    params.seqused_k = nullptr;
+    params.leftpad_k = nullptr;
+    params.knew_ptr = nullptr;
+    params.vnew_ptr = nullptr;
+    params.rotary_cos_ptr = nullptr;
+    params.rotary_sin_ptr = nullptr;
+    params.seqlens_rotary = nullptr;
+    params.kv_batch_idx = nullptr;
+    params.page_table = nullptr;
+    params.oaccum_ptr = nullptr;
+    params.softmax_lseaccum_ptr = nullptr;
+    params.rng_state = nullptr;
+    params.qv_ptr = nullptr;
+    params.q_descale_ptr = nullptr;
+    params.k_descale_ptr = nullptr;
+    params.v_descale_ptr = nullptr;
+    params.num_splits_dynamic_ptr = nullptr;
+    params.num_m_blocks_ptr = nullptr;
+    params.varlen_batch_idx_ptr = nullptr;
+    params.num_nheads_in_l2_ptr = nullptr;
+    params.skip_scheduler_metadata_computation = false;
+    params.varlen_sort_batches = false;
+    params.head_swizzle = false;
+    params.prepare_varlen_pdl = false;
+    params.tile_count_semaphore = nullptr;
+    params.tile_count_semaphore_offset = 0;
+    params.rotary_dim = 0;
+    params.total_knew = 0;
+    params.b_k = 1;
+    params.seqlen_knew = 0;
+    params.pagedkv_tma = false;
+    params.num_pages = 0;
+    params.page_size = 0;
+
+    void* stream_ptr = nullptr;
+    int32_t device_index = q.get_device();
+    aoti_torch_get_current_cuda_stream(device_index, &stream_ptr);
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    run_mha_fwd(params, stream);
+
+    return {out, softmax_lse};
+}
+
+// ===== Tree Attention Backward =====
+std::tuple<Tensor, Tensor, Tensor>
+mha_bwd_tree(Tensor dout,          // (1, S, H, D_v)
+             Tensor q,             // (1, S, H, D)
+             Tensor k,             // (1, S, H_kv, D)
+             Tensor v,             // (1, S, H_kv, D_v)
+             Tensor out,           // (1, S, H, D_v)
+             Tensor softmax_lse,   // (1, H, S)
+             Tensor node_ranges,       // (N, max_depth, 2), int32
+             Tensor node_num_ranges,   // (N,), int32
+             Tensor token_to_node,     // (S,), int32
+             Tensor block_mask_tensor, // (num_q_blocks, num_k_blocks), uint8
+             Tensor n_block_m_range,   // (num_k_blocks, 2), int32
+             int64_t max_depth_val,
+             int64_t num_nodes_val,
+             std::optional<Tensor> dq_,
+             std::optional<Tensor> dk_,
+             std::optional<Tensor> dv_,
+             std::optional<double> softmax_scale_,
+             double softcap,
+             bool deterministic
+             ) {
+    #ifdef FLASHATTENTION_DISABLE_BACKWARD
+        STD_TORCH_CHECK(false, "This flash attention build does not support backward.");
+    #endif
+
+    auto dprops = get_device_prop();
+    STD_TORCH_CHECK(dprops->major >= 9, "Tree attention backward requires Hopper GPUs (SM90+).");
+
+    auto q_type = q.scalar_type();
+    STD_TORCH_CHECK(q_type == torch::headeronly::ScalarType::Half || q_type == torch::headeronly::ScalarType::BFloat16,
+                "Tree attention backward only supports fp16 and bf16");
+    STD_TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
+    STD_TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
+    STD_TORCH_CHECK(out.scalar_type() == q_type, "query and out must have the same dtype");
+    STD_TORCH_CHECK(dout.scalar_type() == q_type, "query and dout must have the same dtype");
+
+    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
+    CHECK_DEVICE(node_ranges); CHECK_DEVICE(node_num_ranges);
+    CHECK_DEVICE(token_to_node); CHECK_DEVICE(block_mask_tensor); CHECK_DEVICE(n_block_m_range);
+
+    STD_TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
+    STD_TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+
+    STD_TORCH_CHECK(q.dim() == 4 && q.size(0) == 1, "q must be (1, S, H, D)");
+
+    int const batch_size = 1;
+    int const seqlen = q.size(1);
+    int const num_heads = q.size(2);
+    int const head_size = q.size(3);
+    int const num_heads_k = k.size(2);
+    int const head_size_v = v.size(3);
+
+    STD_TORCH_CHECK(head_size % 8 == 0, "head_size must be a multiple of 8");
+    STD_TORCH_CHECK(head_size_v % 8 == 0, "head_size_v must be a multiple of 8");
+    STD_TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+
+    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+    int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
+    int const head_size_v_rounded = head_size_rounded;
+
+    // Backward tile sizes (matching flash_bwd_launch_template.h for is_causal=false, sm90)
+    int const kBlockM = head_size_rounded <= 64 ? 128
+        : (head_size_rounded <= 96 ? 64
+           : (head_size_rounded <= 128 ? 80 : 64));
+    int const kBlockN = head_size_rounded <= 128 ? 128
+        : (head_size_rounded <= 192 ? 96 : 80);
+    int const seqlen_q_rounded = round_multiple(seqlen, kBlockM);
+    int const seqlen_k_rounded = round_multiple(seqlen, kBlockN);
+
+    float softmax_scale = softmax_scale_.value_or(1.0 / std::sqrt(float(head_size)));
+
+    Tensor dq, dk, dv;
+    if (dq_.has_value()) {
+        dq = dq_.value();
+        CHECK_DEVICE(dq);
+        STD_TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
+    } else {
+        dq = torch::stable::empty_like(q);
+    }
+    if (dk_.has_value()) {
+        dk = dk_.value();
+        CHECK_DEVICE(dk);
+        STD_TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
+    } else {
+        dk = torch::stable::empty_like(k);
+    }
+    if (dv_.has_value()) {
+        dv = dv_.value();
+        CHECK_DEVICE(dv);
+        STD_TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
+    } else {
+        dv = torch::stable::empty_like(v);
+    }
+
+    auto device_guard = make_device_guard(q);
+
+    Tensor softmax_d = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
+    Tensor softmax_lse_log2 = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
+    Tensor dq_accum = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
+
+    Tensor dk_accum, dv_accum;
+    if (num_heads_k != num_heads) {
+        dk_accum = torch::stable::new_empty(q, {batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
+        dk_accum = torch::stable::fill_(dk_accum, 0.0);
+        dv_accum = torch::stable::new_empty(q, {batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
+        dv_accum = torch::stable::fill_(dv_accum, 0.0);
+    }
+
+    Flash_bwd_params params;
+    set_params_dgrad(params,
+                     batch_size,
+                     seqlen, seqlen,
+                     seqlen_q_rounded, seqlen_k_rounded,
+                     num_heads, num_heads_k,
+                     head_size, head_size_rounded,
+                     q, k, v, out,
+                     dout, dq, dk, dv,
+                     /*cu_seqlens_q=*/nullptr,
+                     /*cu_seqlens_k=*/nullptr,
+                     /*seqused_q=*/nullptr,
+                     /*seqused_k=*/nullptr,
+                     dq_accum.data_ptr(),
+                     num_heads_k != num_heads ? dk_accum.data_ptr() : nullptr,
+                     num_heads_k != num_heads ? dv_accum.data_ptr() : nullptr,
+                     softmax_lse.data_ptr(),
+                     softmax_d.data_ptr(),
+                     /*p_dropout=*/0.f,
+                     softmax_scale,
+                     /*window_size_left=*/-1,
+                     /*window_size_right=*/-1,
+                     /*attention_chunk=*/0,
+                     softcap,
+                     deterministic);
+    params.total_q = seqlen;
+    params.total_k = seqlen;
+    params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();
+    params.dv = head_size_v;
+    params.dv_rounded = head_size_v_rounded;
+
+    // Tree mask params
+    params.is_tree = true;
+    params.node_ranges = static_cast<int*>(node_ranges.data_ptr());
+    params.node_num_ranges = static_cast<int*>(node_num_ranges.data_ptr());
+    params.token_to_node = static_cast<int*>(token_to_node.data_ptr());
+    params.block_mask = static_cast<uint8_t*>(block_mask_tensor.data_ptr());
+    params.n_block_m_range = static_cast<int*>(n_block_m_range.data_ptr());
+    params.max_depth = static_cast<int>(max_depth_val);
+    params.num_nodes = static_cast<int>(num_nodes_val);
+    params.num_k_blocks = block_mask_tensor.size(1);
+    params.num_m_blocks = block_mask_tensor.size(0);
+
+    // n_block_nomask_range is precomputed in Python and packed after n_block_m_range.
+    // Layout: [m_range (N,2), nomask_range (N,2)] concatenated along dim=0 → (2N, 2).
+    // n_block_m_range pointer covers first N rows; nomask_range starts at offset N*2 ints.
+    {
+        int const num_n_blocks_bwd = n_block_m_range.size(0) / 2;  // packed size is 2N
+        params.n_block_nomask_range = static_cast<int*>(n_block_m_range.data_ptr()) + num_n_blocks_bwd * 2;
+    }
+    // Disable PackGQA for tree attention
+    params.pack_gqa = false;
+
+    Tensor dq_semaphore = torch::stable::new_empty(q, {(seqlen + kBlockM - 1) / kBlockM, batch_size, num_heads}, std::make_optional(torch::headeronly::ScalarType::Int));
+    params.dq_semaphore = static_cast<int*>(dq_semaphore.data_ptr());
+    Tensor dk_semaphore, dv_semaphore;
+    if (num_heads_k != num_heads && deterministic) {
+        dk_semaphore = torch::stable::new_zeros(q, {(seqlen + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));
+        dv_semaphore = torch::stable::new_zeros(q, {(seqlen + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));
+        params.dk_semaphore = static_cast<int*>(dk_semaphore.data_ptr());
+        params.dv_semaphore = static_cast<int*>(dv_semaphore.data_ptr());
+    }
+
+    if (seqlen > 0 && num_heads_k > 0) {
+        auto device_idx = torch::stable::accelerator::getCurrentDeviceIndex();
+        void* stream_ptr = nullptr;
+        TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(device_idx, &stream_ptr));
+        cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+        run_mha_bwd(params, stream);
+    }
+
+    return { dq, dk, dv };
+}
+
+void boxed_mha_bwd_tree(
+    StableIValue* stack,
+    uint64_t num_args,
+    uint64_t num_outputs
+) {
+    auto dout = to<Tensor>(stack[0]);
+    auto q = to<Tensor>(stack[1]);
+    auto k = to<Tensor>(stack[2]);
+    auto v = to<Tensor>(stack[3]);
+    auto out = to<Tensor>(stack[4]);
+    auto softmax_lse = to<Tensor>(stack[5]);
+    auto node_ranges = to<Tensor>(stack[6]);
+    auto node_num_ranges = to<Tensor>(stack[7]);
+    auto token_to_node = to<Tensor>(stack[8]);
+    auto block_mask = to<Tensor>(stack[9]);
+    auto n_block_m_range = to<Tensor>(stack[10]);
+    auto max_depth_val = to<int64_t>(stack[11]);
+    auto num_nodes_val = to<int64_t>(stack[12]);
+    auto dq = to<std::optional<Tensor>>(stack[13]);
+    auto dk = to<std::optional<Tensor>>(stack[14]);
+    auto dv = to<std::optional<Tensor>>(stack[15]);
+    auto softmax_scale = to<std::optional<double>>(stack[16]);
+    auto softcap_val = to<double>(stack[17]);
+    auto deterministic = to<bool>(stack[18]);
+
+    auto [dq_out, dk_out, dv_out] = mha_bwd_tree(dout, q, k, v, out, softmax_lse,
+        node_ranges, node_num_ranges, token_to_node, block_mask, n_block_m_range,
+        max_depth_val, num_nodes_val, dq, dk, dv, softmax_scale, softcap_val, deterministic);
+
+    stack[0] = from(dq_out);
+    stack[1] = from(dk_out);
+    stack[2] = from(dv_out);
+}
+
+void boxed_mha_fwd_tree(
+    StableIValue* stack,
+    uint64_t num_args,
+    uint64_t num_outputs
+) {
+    auto q = to<Tensor>(stack[0]);
+    auto k = to<Tensor>(stack[1]);
+    auto v = to<Tensor>(stack[2]);
+    auto node_ranges = to<Tensor>(stack[3]);
+    auto node_num_ranges = to<Tensor>(stack[4]);
+    auto token_to_node = to<Tensor>(stack[5]);
+    auto block_mask = to<Tensor>(stack[6]);
+    auto q_block_n_range = to<Tensor>(stack[7]);
+    auto max_depth_val = to<int64_t>(stack[8]);
+    auto num_nodes_val = to<int64_t>(stack[9]);
+    auto out = to<std::optional<Tensor>>(stack[10]);
+    auto softmax_scale = to<std::optional<double>>(stack[11]);
+    auto softcap_val = to<double>(stack[12]);
+
+    auto result = mha_fwd_tree(q, k, v, node_ranges, node_num_ranges, token_to_node,
+                               block_mask, q_block_n_range, max_depth_val, num_nodes_val,
+                               out, softmax_scale, softcap_val);
+
+    stack[0] = from(result[0]);
+    stack[1] = from(result[1]);
+}
+
 void boxed_mha_fwd(
     StableIValue* stack,
     uint64_t num_args,
@@ -1890,6 +2346,20 @@ void boxed_mha_fwd_get_scheduler_metadata(
 }
 
 STABLE_TORCH_LIBRARY(flash_attn_3, m) {
+    m.def("fwd_tree("
+        "Tensor q,"
+        "Tensor k,"
+        "Tensor v,"
+        "Tensor node_ranges,"
+        "Tensor node_num_ranges,"
+        "Tensor token_to_node,"
+        "Tensor block_mask,"
+        "Tensor q_block_n_range,"
+        "int max_depth,"
+        "int num_nodes,"
+        "Tensor(out!)? out = None,"
+        "float? softmax_scale = None,"
+        "float softcap = 0.0) -> (Tensor(out!), Tensor)");
     m.def("fwd("
         "Tensor q,"
         "Tensor k,"
@@ -1925,6 +2395,26 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "int num_splits = 0,"
         "bool? pack_gqa = None,"
         "int sm_margin = 0) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+    m.def("bwd_tree("
+        "Tensor dout,"
+        "Tensor q,"
+        "Tensor k,"
+        "Tensor v,"
+        "Tensor out,"
+        "Tensor softmax_lse,"
+        "Tensor node_ranges,"
+        "Tensor node_num_ranges,"
+        "Tensor token_to_node,"
+        "Tensor block_mask,"
+        "Tensor n_block_m_range,"
+        "int max_depth,"
+        "int num_nodes,"
+        "Tensor(dq!)? dq = None,"
+        "Tensor(dk!)? dk = None,"
+        "Tensor(dv!)? dv = None,"
+        "float? softmax_scale = None,"
+        "float softcap = 0.0,"
+        "bool deterministic = False) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!))");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
@@ -1981,6 +2471,8 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
 }
 
 STABLE_TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
+    m.impl("fwd_tree", &boxed_mha_fwd_tree);
+    m.impl("bwd_tree", &boxed_mha_bwd_tree);
     m.impl("fwd", &boxed_mha_fwd);
     m.impl("bwd", &boxed_mha_bwd);
     m.impl("fwd_combine", &boxed_mha_combine);

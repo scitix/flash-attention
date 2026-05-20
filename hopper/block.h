@@ -16,7 +16,15 @@ struct BlockMN {
             int const m_block, int const bidb, int const split_idx, int const num_splits,
             int const window_size_left, int const window_size_right,
             cutlass::FastDivmod const& attention_chunk_divmod,
-            cutlass::FastDivmod const& qhead_per_khead_divmod) {
+            cutlass::FastDivmod const& qhead_per_khead_divmod,
+            int const* q_block_n_range = nullptr) {
+
+        // Tree mask: read precomputed K-block range directly
+        if (q_block_n_range != nullptr) {
+            int n_block_min = q_block_n_range[m_block * 2];
+            int n_block_max = q_block_n_range[m_block * 2 + 1];
+            return {n_block_min, n_block_max};
+        }
 
         int const seqlen_k = seqlen_info.seqlen_k;
         int const seqlen_q = seqlen_info.seqlen_q;

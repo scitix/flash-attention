@@ -25,6 +25,8 @@
 
 using namespace cute;
 
+template <typename T> struct KernelTag { using type = T; };
+
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
           bool PackGQA, bool Split, bool V_colmajor>
@@ -52,9 +54,20 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ClusterShape = cute::Shape<Int<ClusterM>, _1, _1>;
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
-        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor>,
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, /*Is_tree_=*/false>,
         flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
     >;
+    // Tree attention: separate mainloop with Is_tree=true, specialized by kMaxDepth.
+    // Compile 4 specializations (2,4,8,16) to match actual tree depth with minimal registers.
+    #define FLASH_FWD_TREE_MAINLOOP(kMD) \
+        std::conditional_t<Arch >= 90, \
+            flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, true, kMD>, \
+            flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>>
+    using CollectiveMainloopTree2  = FLASH_FWD_TREE_MAINLOOP(2);
+    using CollectiveMainloopTree4  = FLASH_FWD_TREE_MAINLOOP(4);
+    using CollectiveMainloopTree8  = FLASH_FWD_TREE_MAINLOOP(8);
+    using CollectiveMainloopTree16 = FLASH_FWD_TREE_MAINLOOP(16);
+    #undef FLASH_FWD_TREE_MAINLOOP
     using CollectiveEpilogue = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
 
     static constexpr int NumProducerThreads = Arch >= 90 ? CollectiveMainloop::NumProducerThreads : CollectiveMainloop::NumMmaThreads;
@@ -79,6 +92,18 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
+    // Tree attention: kernel types for each kMaxDepth specialization
+    using SchedulerTree = SchedulerSingleTile;
+    #define FLASH_FWD_TREE_KERNEL(kMD, suffix) \
+        using CollectiveEpilogueTree##suffix = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloopTree##suffix::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>; \
+        using AttnKernelTree##suffix = std::conditional_t<Arch >= 90, \
+            flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, SchedulerTree>>, \
+            flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloopTree##suffix, CollectiveEpilogueTree##suffix, SchedulerSingleTile>>>;
+    FLASH_FWD_TREE_KERNEL(2,  2)
+    FLASH_FWD_TREE_KERNEL(4,  4)
+    FLASH_FWD_TREE_KERNEL(8,  8)
+    FLASH_FWD_TREE_KERNEL(16, 16)
+    #undef FLASH_FWD_TREE_KERNEL
 
     bool const is_varlen_q = params.cu_seqlens_q;
     bool const is_varlen_k = params.cu_seqlens_k;
@@ -86,10 +111,15 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     int seqlen_q = !is_varlen_q ? params.seqlen_q : params.total_q;
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? (params.kv_batch_idx ? params.b_k : params.b) : 1;
+    // For varlen + paged KV: the batch/page stride must be non-zero even when
+    // is_varlen_k is true, because PagedKVManager indexes pages via this stride.
+    // Standard varlen (no pages) uses 0 since K is packed and offset via cu_seqlens_k.
+    auto k_page_or_batch_stride = (!is_varlen_k || params.page_table) ? params.k_batch_stride : 0;
+    auto v_page_or_batch_stride = (!is_varlen_k || params.page_table) ? params.v_batch_stride : 0;
     typename CollectiveMainloop::StrideV v_strides =
         cute::conditional_return<!V_colmajor>(
-            make_stride(params.v_row_stride, _1{}, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0),
-            make_stride(_1{}, params.v_dim_stride, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0));
+            make_stride(params.v_row_stride, _1{}, params.v_head_stride, v_page_or_batch_stride),
+            make_stride(_1{}, params.v_dim_stride, params.v_head_stride, v_page_or_batch_stride));
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
         {seqlen_q, params.d, params.h, batch_q},  // shape_Q
@@ -97,7 +127,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         static_cast<Element*>(params.k_ptr),
         {!params.page_table ? (!is_varlen_k ? params.seqlen_k : params.total_k) : params.page_size,
          params.d, params.h_k, !params.page_table ? batch_k : params.num_pages},  // shape_K
-        {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0},  // stride_K
+        {params.k_row_stride, _1{}, params.k_head_stride, k_page_or_batch_stride},  // stride_K
         static_cast<Element*>(params.v_ptr),
         params.dv,  // headdim_v
         v_strides,  // stride_V
@@ -129,7 +159,11 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.kv_batch_idx,
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k,
-        params.leftpad_k, params.seqlens_rotary
+        params.leftpad_k, params.seqlens_rotary,
+        // Tree mask fields
+        params.node_ranges, params.node_num_ranges, params.token_to_node,
+        reinterpret_cast<uint8_t const*>(params.block_mask), params.q_block_n_range,
+        params.max_depth, params.num_k_blocks, params.is_tree
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.o_ptr),
@@ -167,34 +201,97 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
 
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
 
-    dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
-    dim3 block_dims = AttnKernel::get_block_shape();
-    int smem_size = AttnKernel::SharedStorageSize;
-    // int smem_size_q = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_q));
-    // int smem_size_k = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_k));
-    // int smem_size_v = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_v));
-    // printf("smem_size = %d, q = %d, k = %d, v = %d\n", smem_size, smem_size_q, smem_size_k, smem_size_v);
-    // Get the ptr to kernel function.
-    if constexpr (size(ClusterShape{}) > 1) {
-        void const* kernel = (void const*) cutlass::device_kernel<AttnKernel>;
-        if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    // Helper to do the actual CUDA launch given pre-built kernel params
+    auto do_launch = [&](auto kernel_params, auto kernel_type_tag) {
+        using Kernel = typename decltype(kernel_type_tag)::type;
+        dim3 grid_dims = Kernel::get_grid_shape(kernel_params);
+        dim3 block_dims = Kernel::get_block_shape();
+        int smem_size = Kernel::SharedStorageSize;
+        if constexpr (size(ClusterShape{}) > 1) {
+            void const* kernel = (void const*) cutlass::device_kernel<Kernel>;
+            if (smem_size >= 48 * 1024) {
+                CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            }
+            dim3 cluster_dims(size<0>(ClusterShape{}), size<1>(ClusterShape{}), size<2>(ClusterShape{}));
+            cutlass::ClusterLaunchParams launch_params{grid_dims, block_dims, cluster_dims, smem_size, stream};
+            CHECK_CUTLASS(cutlass::launch_kernel_on_cluster(launch_params, kernel, kernel_params));
+        } else {
+            auto kernel = cutlass::device_kernel<Kernel>;
+            if (smem_size >= 48 * 1024) {
+                CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            }
+            CHECK_CUTLASS(cutlass::kernel_launch<Kernel>(grid_dims, block_dims, smem_size, stream, kernel_params,
+                                               Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl /*launch_with_pdl*/));
         }
-        dim3 cluster_dims(size<0>(ClusterShape{}), size<1>(ClusterShape{}), size<2>(ClusterShape{}));
-        cutlass::ClusterLaunchParams launch_params{grid_dims, block_dims, cluster_dims, smem_size, stream};
-        CHECK_CUTLASS(cutlass::launch_kernel_on_cluster(launch_params, kernel, kernel_params));
+    };
+
+    // Tree attention: dispatch on max_depth to select the right kMaxDepth specialization.
+    // Each specialization uses only the registers needed for its depth.
+    if (params.is_tree) {
+        // Build tree mainloop args and launch for a specific CollectiveMainloopTree type
+        #define FLASH_FWD_LAUNCH_TREE(TreeMainloop, TreeKernel) \
+        { \
+            typename TreeMainloop::Arguments mainloop_args_tree { \
+                static_cast<Element const*>(params.q_ptr), \
+                {seqlen_q, params.d, params.h, batch_q}, \
+                {params.q_row_stride, _1{}, params.q_head_stride, !is_varlen_q ? params.q_batch_stride : 0}, \
+                static_cast<Element*>(params.k_ptr), \
+                {!params.page_table ? (!is_varlen_k ? params.seqlen_k : params.total_k) : params.page_size, \
+                 params.d, params.h_k, !params.page_table ? batch_k : params.num_pages}, \
+                {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0}, \
+                static_cast<Element*>(params.v_ptr), \
+                params.dv, \
+                v_strides, \
+                static_cast<Element const*>(params.knew_ptr), \
+                {!is_varlen_k_new ? params.seqlen_knew : params.total_knew, params.d, params.h_k, !is_varlen_k_new ? params.b : 1}, \
+                {params.knew_row_stride, _1{}, params.knew_head_stride, !is_varlen_k_new ? params.knew_batch_stride : 0}, \
+                static_cast<Element const*>(params.vnew_ptr), \
+                {params.vnew_row_stride, _1{}, params.vnew_head_stride, !is_varlen_k_new ? params.vnew_batch_stride : 0}, \
+                static_cast<Element const*>(params.qv_ptr), \
+                {params.qv_row_stride, _1{}, params.qv_head_stride, !is_varlen_q ? params.qv_batch_stride : 0}, \
+                static_cast<Element const*>(params.rotary_cos_ptr), \
+                {params.seqlen_k, params.rotary_dim / 2}, \
+                {params.rotary_dim / 2, _1{}}, \
+                static_cast<Element const*>(params.rotary_sin_ptr), \
+                {params.rotary_dim / 2, _1{}}, \
+                params.is_rotary_interleaved, \
+                params.page_table, \
+                {params.kv_batch_idx ? params.b_k : params.b, !params.page_table ? 0 : params.seqlen_k / params.page_size}, \
+                {params.page_table_batch_stride, _1{}}, \
+                params.scale_softmax, \
+                params.q_descale_ptr, params.k_descale_ptr, params.v_descale_ptr, \
+                {params.q_descale_batch_stride, params.q_descale_head_stride}, \
+                {params.k_descale_batch_stride, params.k_descale_head_stride}, \
+                {params.v_descale_batch_stride, params.v_descale_head_stride}, \
+                params.window_size_left, params.window_size_right, params.attention_chunk, \
+                params.softcap, \
+                params.num_splits, \
+                params.kv_batch_idx, \
+                params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew, \
+                params.seqused_q, params.seqused_k, \
+                params.leftpad_k, params.seqlens_rotary, \
+                params.node_ranges, params.node_num_ranges, params.token_to_node, \
+                reinterpret_cast<uint8_t const*>(params.block_mask), params.q_block_n_range, \
+                params.max_depth, params.num_k_blocks, params.is_tree \
+            }; \
+            auto kp = TreeKernel::to_underlying_arguments({mainloop_args_tree, epilogue_args, {device, params.num_sm}, scheduler_args}); \
+            do_launch(kp, KernelTag<TreeKernel>{}); \
+        }
+        // Runtime dispatch: pick smallest kMaxDepth that covers actual max_depth
+        if (params.max_depth <= 2) {
+            FLASH_FWD_LAUNCH_TREE(CollectiveMainloopTree2, AttnKernelTree2);
+        } else if (params.max_depth <= 4) {
+            FLASH_FWD_LAUNCH_TREE(CollectiveMainloopTree4, AttnKernelTree4);
+        } else if (params.max_depth <= 8) {
+            FLASH_FWD_LAUNCH_TREE(CollectiveMainloopTree8, AttnKernelTree8);
+        } else {
+            FLASH_FWD_LAUNCH_TREE(CollectiveMainloopTree16, AttnKernelTree16);
+        }
+        #undef FLASH_FWD_LAUNCH_TREE
     } else {
-        auto kernel = cutlass::device_kernel<AttnKernel>;
-        if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-        }
-        // kernel<<<grid_dims, block_dims, smem_size, stream>>>(kernel_params);
-        CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params,
-                                           Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl /*launch_with_pdl*/));
+        auto kp = AttnKernel::to_underlying_arguments({mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});
+        do_launch(kp, KernelTag<AttnKernel>{});
     }
 }
 
